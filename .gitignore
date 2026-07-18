@@ -1,0 +1,44 @@
+# ===== Секреты / окружение =====
+.env
+.env.*
+!.env.example
+
+# ===== База данных =====
+*.db
+*.sqlite
+*.sqlite3
+data/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.Python
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+ENV/
+
+# Кэши / тесты
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== PyCharm / JetBrains =====
+.idea/
+*.iml
+*.iws
+out/
+
+# ===== ОС =====
+.DS_Store
+Thumbs.db
+*.sh

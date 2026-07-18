@@ -1,0 +1,113 @@
+"""
+Инлайн-клавиатуры и мелкие UI-хелперы (kb, btn, mention).
+Зависит от config и db (для списка участников чата).
+"""
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from config import WEEKDAY_NAMES
+from db import chat_members
+
+
+def kb(rows):
+    return InlineKeyboardMarkup(rows)
+
+
+def btn(text, data):
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def mention(user_id, name):
+    safe = (name or "user").replace("<", "&lt;").replace(">", "&gt;")
+    return f'<a href="tg://user?id={user_id}">{safe}</a>'
+
+
+# --- Статичные клавиатуры ---------------------------------------------
+KB_KIND = kb([
+    [btn("📌 Разовое", "kind:once"), btn("🔁 Периодическое", "kind:repeat")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+KB_DATE = kb([
+    [btn("Сегодня", "date:0"), btn("Завтра", "date:1")],
+    [btn("+2 дня", "date:2"), btn("+3 дня", "date:3"), btn("+7 дней", "date:7")],
+    [btn("📅 Своя дата", "date:manual")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+KB_TIME = kb([
+    [btn("09:00", "time:09:00"), btn("12:00", "time:12:00"), btn("15:00", "time:15:00")],
+    [btn("18:00", "time:18:00"), btn("21:00", "time:21:00")],
+    [btn("🕒 Своё время", "time:manual")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+KB_PERIOD = kb([
+    [btn("Каждый день", "period:daily")],
+    [btn("По дням недели", "period:weekly")],
+    [btn("Каждые N дней", "period:ndays")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+KB_STARTDATE = kb([
+    [btn("Сегодня", "sd:0"), btn("Завтра", "sd:1")],
+    [btn("+2 дня", "sd:2"), btn("+3 дня", "sd:3"), btn("+7 дней", "sd:7")],
+    [btn("📅 Своя дата", "sd:manual")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+
+# --- Динамические клавиатуры ------------------------------------------
+def kb_target(chat_id, selected: set, creator_id):
+    """Мультивыбор адресатов: «всех» + список участников чата (включая создателя)."""
+    rows = [[
+        btn(("✅ " if "all" in selected else "") + "👥 Всех", "tg:all"),
+    ]]
+    # все известные участники, включая самого создателя — он такой же адресат
+    row = []
+    for m in chat_members(chat_id):
+        mark = "✅ " if m["user_id"] in selected else ""
+        name = (m["first_name"] or str(m["user_id"]))[:20]
+        if m["user_id"] == creator_id:
+            name += " (вы)"
+        row.append(btn(f"{mark}{name}", f"tg:{m['user_id']}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("Готово ▶️", "tg:done")])
+    rows.append([btn("✖️ Отмена", "cancel")])
+    return kb(rows)
+
+
+def kb_weekdays(selected: set):
+    rows, row = [], []
+    for i, name in enumerate(WEEKDAY_NAMES):
+        mark = "✅" if i in selected else "▫️"
+        row.append(btn(f"{mark} {name}", f"wd:{i}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("Готово ▶️", "wd:done")])
+    rows.append([btn("✖️ Отмена", "cancel")])
+    return kb(rows)
+
+
+def kb_item(rem_id):
+    return kb([[
+        btn("✏️ Изменить", f"edit:{rem_id}"),
+        btn("🗑 Удалить", f"rm:{rem_id}"),
+    ]])
+
+
+def kb_edit_menu(rem_id, with_target=False):
+    rows = [
+        [btn("🕒 Время", f"ed:time:{rem_id}"), btn("📝 Текст", f"ed:text:{rem_id}")],
+    ]
+    if with_target:
+        rows.append([btn("👤 Кому", f"ed:target:{rem_id}")])
+    rows.append([btn("↩️ Назад", f"ed:back:{rem_id}")])
+    return kb(rows)

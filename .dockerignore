@@ -1,0 +1,33 @@
+# Секреты и локальная БД — не тащим в образ
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+data/
+
+# Python-мусор
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE
+.idea/
+*.iml
+
+# VCS / прочее
+.git/
+.gitignore
+.dockerignore
+*.md
+.DS_Store
+*.sh

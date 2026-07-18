@@ -1,0 +1,11 @@
+services:
+  reminder-bot:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # переопределяем путь к БД на volume (важнее значения из .env)
+      - DB_PATH=/data/reminders.db
+    volumes:
+      - ./data:/data
