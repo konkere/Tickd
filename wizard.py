@@ -16,6 +16,7 @@ from telegram.ext import (
 from config import (
     DEFAULT_TZ, log,
     S_KIND, S_DATE, S_TIME, S_PERIOD, S_WEEKDAYS, S_NDAYS,
+    S_MONTHDAY, S_MONTHDAY_MANUAL, S_YEARDATE,
     S_STARTDATE, S_STARTDATE_MANUAL,
     S_TIME_MANUAL, S_DATE_MANUAL, S_TEXT, S_TARGET,
     CLEANUP_DELAY_SERVICE, CLEANUP_DELAY_SYSTEM, WIZARD_TIMEOUT, WEEKDAY_NAMES,
@@ -27,9 +28,10 @@ from drafts import (
 )
 from access import is_allowed
 from cleanup import schedule_delete, track_msg, purge_tracked
-from formatting import plain_text
+from formatting import plain_text, month_day_str, year_date_str
 from keyboards import (
-    KB_KIND, KB_DATE, KB_TIME, KB_PERIOD, KB_STARTDATE, kb_weekdays, kb_target,
+    KB_KIND, KB_DATE, KB_TIME, KB_PERIOD, KB_MONTHDAY, KB_STARTDATE,
+    kb_weekdays, kb_target,
 )
 from scheduler import schedule_reminder
 
@@ -234,13 +236,21 @@ async def on_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rem_id = context.user_data["draft_id"]
 
     if period == "daily":
-        draft_set(rem_id, weekdays=None, interval_sec=None)
+        draft_set(rem_id, weekdays=None, interval_sec=None, month_day=None, year_date=None)
         await q.edit_message_text("Во сколько каждый день?", reply_markup=KB_TIME)
         return S_TIME
     elif period == "weekly":
         context.user_data["weekdays"] = set()
         await q.edit_message_text("Выбери дни недели:", reply_markup=kb_weekdays(set()))
         return S_WEEKDAYS
+    elif period == "monthly":
+        await q.edit_message_text("Какого числа каждый месяц?", reply_markup=KB_MONTHDAY)
+        return S_MONTHDAY
+    elif period == "yearly":
+        await q.edit_message_text(
+            "Какая дата? Пришли сообщением: ДД.ММ\n(например 14.07 или «8 марта»)"
+        )
+        return S_YEARDATE
     else:  # ndays
         await q.edit_message_text("Каждые сколько дней? Пришли число (например 3):")
         return S_NDAYS
@@ -258,7 +268,7 @@ async def on_weekdays(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return S_WEEKDAYS
         rem_id = context.user_data["draft_id"]
         csv = ",".join(str(d) for d in sorted(selected))
-        draft_set(rem_id, weekdays=csv, interval_sec=None)
+        draft_set(rem_id, weekdays=csv, interval_sec=None, month_day=None, year_date=None)
         await q.edit_message_text("Во сколько?", reply_markup=KB_TIME)
         return S_TIME
 
@@ -280,10 +290,86 @@ async def on_ndays(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await wiz_reply(update, context, "Нужно целое число ≥ 1. Попробуй ещё:")
         return S_NDAYS
     rem_id = context.user_data["draft_id"]
-    draft_set(rem_id, interval_sec=n * 86400, weekdays=None)
+    draft_set(rem_id, interval_sec=n * 86400, weekdays=None, month_day=None, year_date=None)
     # для «каждые N дней» нужна дата старта — спрашиваем
     await wiz_reply(update, context, "С какого дня начинаем?", reply_markup=KB_STARTDATE)
     return S_STARTDATE
+
+
+def _apply_month_day(rem_id, md: int):
+    """Сохраняет день месяца и обнуляет поля других видов периодики."""
+    draft_set(rem_id, month_day=md, weekdays=None, interval_sec=None, year_date=None)
+
+
+async def on_monthday(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    val = q.data.split(":")[1]
+    if val == "manual":
+        await q.edit_message_text(
+            "Введи число месяца сообщением (от 1 до 31, например 20):"
+        )
+        return S_MONTHDAY_MANUAL
+    md = int(val)
+    _apply_month_day(context.user_data["draft_id"], md)
+    await q.edit_message_text(
+        f"Ок, {month_day_str(md)}. Во сколько?", reply_markup=KB_TIME
+    )
+    return S_TIME
+
+
+async def on_monthday_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_user_msg(update, context)
+    try:
+        md = int(update.message.text.strip())
+        assert 1 <= md <= 31
+    except Exception:
+        await wiz_reply(update, context, "Нужно число от 1 до 31. Попробуй ещё:")
+        return S_MONTHDAY_MANUAL
+    _apply_month_day(context.user_data["draft_id"], md)
+    hint = ""
+    if md >= 29:
+        hint = "\n(в коротких месяцах сработает в последний день)"
+    await wiz_reply(
+        update, context,
+        f"Ок, {month_day_str(md)}.{hint} Во сколько?", reply_markup=KB_TIME,
+    )
+    return S_TIME
+
+
+async def on_yeardate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_user_msg(update, context)
+    text = update.message.text.strip()
+    # Сначала разбираем ДД.ММ сами через високосный опорный год: parse_date
+    # валидирует дату текущим годом и отверг бы 29.02 в невисокосный.
+    m = re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})(?:[.\-/]\d{2,4})?", text)
+    if m:
+        day, month = int(m.group(1)), int(m.group(2))
+        try:
+            dt.date(2024, month, day)   # 2024 високосный: 29.02 проходит
+        except ValueError:
+            day = None
+    else:
+        d = parse_date(text)            # свободные формы: «8 марта» и т.п.
+        day, month = (d.day, d.month) if d else (None, None)
+    if day is None:
+        await wiz_reply(update, context, "Не понял дату. Формат ДД.ММ, попробуй ещё:")
+        return S_YEARDATE
+    # год из ввода не важен — напоминание ежегодное, храним только MM-DD
+    draft_set(
+        context.user_data["draft_id"],
+        year_date=f"{month:02d}-{day:02d}",
+        weekdays=None, interval_sec=None, month_day=None,
+    )
+    hint = ""
+    if (month, day) == (2, 29):
+        hint = "\n(в невисокосные годы сработает 28.02)"
+    await wiz_reply(
+        update, context,
+        f"Ок, каждый год {day:02d}.{month:02d}.{hint} Во сколько?",
+        reply_markup=KB_TIME,
+    )
+    return S_TIME
 
 
 async def on_startdate(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -380,9 +466,15 @@ async def _finish(update, context, via_callback):
         when = dt.datetime.fromisoformat(row["run_at"]).strftime("%d.%m в %H:%M")
         summary = f"📌 Разовое #{rem_id}\n{when}\n{preview}"
     else:
+        month_day = row["month_day"] if "month_day" in row.keys() else None
+        year_date = row["year_date"] if "year_date" in row.keys() else None
         if row["weekdays"]:
             days = ",".join(WEEKDAY_NAMES[int(d)] for d in row["weekdays"].split(","))
             sched = f"{days} в {row['at_time']}"
+        elif month_day:
+            sched = f"{month_day_str(month_day)} в {row['at_time']}"
+        elif year_date:
+            sched = f"каждый год {year_date_str(year_date)} в {row['at_time']}"
         elif row["interval_sec"]:
             sched = f"каждые {row['interval_sec'] // 86400} дн в {row['at_time']}"
             if "start_date" in row.keys() and row["start_date"]:
@@ -433,6 +525,9 @@ def build_wizard() -> ConversationHandler:
             S_PERIOD: [CallbackQueryHandler(on_period, pattern=r"^period:")],
             S_WEEKDAYS: [CallbackQueryHandler(on_weekdays, pattern=r"^wd:")],
             S_NDAYS: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_ndays)],
+            S_MONTHDAY: [CallbackQueryHandler(on_monthday, pattern=r"^md:")],
+            S_MONTHDAY_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_monthday_manual)],
+            S_YEARDATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_yeardate)],
             S_STARTDATE: [CallbackQueryHandler(on_startdate, pattern=r"^sd:")],
             S_STARTDATE_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_startdate_manual)],
             S_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_text)],

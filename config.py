@@ -25,6 +25,11 @@ ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
 
+# Догон пропущенных напоминаний после простоя: при старте бот отправляет
+# уведомления, чьё расчётное время пришлось на даунтайм, если пропуск не
+# старше этого окна (в часах). 0 — отключить догон совсем.
+CATCHUP_WINDOW_HOURS = int(os.environ.get("CATCHUP_WINDOW_HOURS", "24"))
+
 # Авточистка чата: удалять системные сообщения и служебную переписку с ботом,
 # оставляя сработавшие напоминания и обычные сообщения людей.
 # Значение по умолчанию берётся из .env (CLEANUP=on|off), дальше переключается
@@ -90,13 +95,16 @@ WEEKDAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     S_PERIOD,       # частота (для repeat: день/неделя/N)
     S_WEEKDAYS,     # дни недели (для repeat weekly)
     S_NDAYS,        # ручной ввод N дней
+    S_MONTHDAY,     # день месяца (для repeat monthly)
+    S_MONTHDAY_MANUAL,  # ручной ввод дня месяца
+    S_YEARDATE,     # дата ДД.ММ (для repeat yearly)
     S_STARTDATE,    # дата старта (для repeat «каждые N дней»)
     S_STARTDATE_MANUAL,  # ручной ввод даты старта
     S_TIME_MANUAL,  # ручной ввод времени ЧЧ:ММ
     S_DATE_MANUAL,  # ручной ввод даты
     S_TEXT,         # текст напоминания
     S_TARGET,       # кого тегать
-) = range(12)
+) = range(15)
 
 # Состояния визарда редактирования
 (E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET) = range(100, 105)

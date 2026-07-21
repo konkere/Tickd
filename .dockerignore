@@ -5,6 +5,7 @@
 *.db
 *.sqlite
 *.sqlite3
+*.patch
 data/
 
 # Python-мусор

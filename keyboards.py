@@ -46,6 +46,16 @@ KB_PERIOD = kb([
     [btn("Каждый день", "period:daily")],
     [btn("По дням недели", "period:weekly")],
     [btn("Каждые N дней", "period:ndays")],
+    [btn("Каждое число месяца", "period:monthly")],
+    [btn("Каждый год (памятная дата)", "period:yearly")],
+    [btn("✖️ Отмена", "cancel")],
+])
+
+KB_MONTHDAY = kb([
+    [btn("1", "md:1"), btn("5", "md:5"), btn("10", "md:10")],
+    [btn("15", "md:15"), btn("20", "md:20"), btn("25", "md:25")],
+    [btn("Последний день месяца", "md:-1")],
+    [btn("🔢 Своё число", "md:manual")],
     [btn("✖️ Отмена", "cancel")],
 ])
 

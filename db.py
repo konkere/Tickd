@@ -35,6 +35,9 @@ def init_db():
             run_at        TEXT,               -- ISO datetime для 'once'
             interval_sec  INTEGER,            -- период в секундах для 'repeat'
             weekdays      TEXT,               -- CSV дней недели 0-6 (для weekly)
+            month_day     INTEGER,            -- день месяца 1-31 или -1 (последний)
+            year_date     TEXT,               -- 'MM-DD' для ежегодных
+            next_run_at   TEXT,               -- ISO ближайшего срабатывания (для догона)
             at_time       TEXT,               -- 'HH:MM' для repeat
             start_date    TEXT,               -- ISO date: старт для 'каждые N дней'
             target        TEXT,               -- 'self' | 'all' | 'ids'
@@ -63,6 +66,12 @@ def init_db():
         con.execute("ALTER TABLE reminders ADD COLUMN target_ids TEXT")
     if "start_date" not in cols:
         con.execute("ALTER TABLE reminders ADD COLUMN start_date TEXT")
+    if "month_day" not in cols:
+        con.execute("ALTER TABLE reminders ADD COLUMN month_day INTEGER")
+    if "year_date" not in cols:
+        con.execute("ALTER TABLE reminders ADD COLUMN year_date TEXT")
+    if "next_run_at" not in cols:
+        con.execute("ALTER TABLE reminders ADD COLUMN next_run_at TEXT")
     con.commit()
     con.close()
 
