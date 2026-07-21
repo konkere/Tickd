@@ -33,10 +33,10 @@ from scheduler import restore_jobs
 from commands import (
     start, list_reminders, delete, whoami,
     allow_add, allow_del, allow_list, cleanup_cmd,
-    on_system_message, on_user_command, track,
+    on_system_message, on_user_command, track, list_back, list_page, list_noop,
 )
 from wizard import build_wizard
-from edit import build_edit_handler, rm_ask, rm_yes, rm_no
+from edit import build_edit_handler, rm_ask, rm_yes, rm_no, open_card
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -71,6 +71,11 @@ def main():
     app.add_handler(CallbackQueryHandler(rm_ask, pattern=r"^rm:\d+$"))
     app.add_handler(CallbackQueryHandler(rm_yes, pattern=r"^rmyes:\d+$"))
     app.add_handler(CallbackQueryHandler(rm_no, pattern=r"^rmno:\d+$"))
+    # список: открыть карточку по номеру и вернуться к списку
+    app.add_handler(CallbackQueryHandler(open_card, pattern=r"^open:\d+$"))
+    app.add_handler(CallbackQueryHandler(list_back, pattern=r"^list:back$"))
+    app.add_handler(CallbackQueryHandler(list_page, pattern=r"^page:\d+$"))
+    app.add_handler(CallbackQueryHandler(list_noop, pattern=r"^noop$"))
     # авточистка: системные сообщения — быстро, команды пользователя — через 5 мин.
     # group=1, чтобы не перехватывать обработку у команд/визарда (они в group=0).
     app.add_handler(MessageHandler(filters.StatusUpdate.ALL, on_system_message), group=1)

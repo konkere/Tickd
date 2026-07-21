@@ -14,8 +14,8 @@ from config import (
 from db import db, remember_user
 from access import is_admin, restricted, admin_only
 from cleanup import cleanup_enabled, cleanup_set, schedule_delete, service_reply
-from formatting import format_reminder
-from keyboards import kb_item
+from formatting import format_reminder, format_line
+from keyboards import kb_item, kb_list, PAGE_SIZE
 
 
 # ----------------------------------------------------------------------
@@ -41,24 +41,79 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await service_reply(update, context, base + (admin if (u and is_admin(u.id)) else ""))
 
 
-@restricted
-async def list_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
+def build_list(chat_id, app, page=1):
+    """Готовит (текст, клавиатура) для страницы списка напоминаний чата.
+    page — номер страницы с 1. Возвращает (None, None), если активных нет."""
     con = db()
     rows = con.execute(
         "SELECT * FROM reminders WHERE chat_id=? AND is_active=1 AND is_draft=0 ORDER BY id",
-        (chat.id,),
+        (chat_id,),
     ).fetchall()
     con.close()
     if not rows:
+        return None, None
+
+    total = len(rows)
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    page = max(1, min(page, total_pages))          # зажимаем в границы
+    start = (page - 1) * PAGE_SIZE                  # индекс первого на странице
+    page_rows = rows[start:start + PAGE_SIZE]
+    start_pos = start + 1                           # сквозной номер первого пункта
+
+    lines = [
+        format_line(r, start_pos + i, app)
+        for i, r in enumerate(page_rows)
+    ]
+    if total_pages > 1:
+        header = (f"📋 Напоминаний: {total} · стр {page}/{total_pages}\n"
+                  f"Нажми номер, чтобы открыть.\n\n")
+    else:
+        header = f"📋 Напоминаний: {total}\nНажми номер, чтобы открыть.\n\n"
+
+    ids = [r["id"] for r in page_rows]
+    markup = kb_list(ids, page, total_pages, start_pos)
+    return header + "\n".join(lines), markup
+
+
+@restricted
+async def list_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    text, markup = build_list(chat.id, context.application, page=1)
+    if text is None:
         await service_reply(update, context, "Активных напоминаний нет.")
         return
-    # каждое напоминание — отдельным сообщением со своими кнопками
-    for r in rows:
-        m = await update.message.reply_text(
-            format_reminder(r, context.application), reply_markup=kb_item(r["id"])
-        )
-        schedule_delete(context, m.chat_id, m.message_id, CLEANUP_DELAY_SERVICE)
+    # ОДНО сообщение с пагинацией — не упираемся ни в лимит сообщений,
+    # ни в лимит длины: на странице максимум PAGE_SIZE пунктов.
+    m = await update.message.reply_text(text, reply_markup=markup)
+    schedule_delete(context, m.chat_id, m.message_id, CLEANUP_DELAY_SERVICE)
+
+
+async def list_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка «К списку» из карточки — возвращаем список (первую страницу)."""
+    q = update.callback_query
+    await q.answer()
+    text, markup = build_list(update.effective_chat.id, context.application, page=1)
+    if text is None:
+        await q.edit_message_text("Активных напоминаний нет.")
+        return
+    await q.edit_message_text(text, reply_markup=markup)
+
+
+async def list_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Навигация по страницам: callback 'page:<n>'."""
+    q = update.callback_query
+    await q.answer()
+    page = int(q.data.split(":")[1])
+    text, markup = build_list(update.effective_chat.id, context.application, page=page)
+    if text is None:
+        await q.edit_message_text("Активных напоминаний нет.")
+        return
+    await q.edit_message_text(text, reply_markup=markup)
+
+
+async def list_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Заглушка для неактивных кнопок навигации (·, счётчик страниц)."""
+    await update.callback_query.answer()
 
 
 @restricted

@@ -97,10 +97,41 @@ def kb_weekdays(selected: set):
 
 
 def kb_item(rem_id):
-    return kb([[
-        btn("✏️ Изменить", f"edit:{rem_id}"),
-        btn("🗑 Удалить", f"rm:{rem_id}"),
-    ]])
+    return kb([
+        [btn("✏️ Изменить", f"edit:{rem_id}"), btn("🗑 Удалить", f"rm:{rem_id}")],
+        [btn("↩️ К списку", "list:back")],
+    ])
+
+
+PAGE_SIZE = 10
+
+
+def kb_list(page_ids, page, total_pages, start_pos):
+    """Кнопки для одной страницы списка.
+    page_ids   — id напоминаний текущей страницы;
+    page       — номер текущей страницы (с 1);
+    total_pages— всего страниц;
+    start_pos  — номер первого пункта страницы в сквозной нумерации.
+    Рисует кнопки-номера (#start_pos..) по 5 в ряд + ряд навигации, если >1 стр."""
+    rows, row = [], []
+    for offset, rem_id in enumerate(page_ids):
+        pos = start_pos + offset
+        row.append(btn(f"#{pos}", f"open:{rem_id}"))
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    if total_pages > 1:
+        nav = []
+        # ◀ активна, если не первая страница
+        nav.append(btn("◀", f"page:{page-1}") if page > 1 else btn("·", "noop"))
+        nav.append(btn(f"стр {page}/{total_pages}", "noop"))
+        nav.append(btn("▶", f"page:{page+1}") if page < total_pages else btn("·", "noop"))
+        rows.append(nav)
+
+    return kb(rows) if rows else None
 
 
 def kb_edit_menu(rem_id, with_target=False):

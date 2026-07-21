@@ -12,13 +12,18 @@ from config import DEFAULT_TZ, WEEKDAY_NAMES
 from db import name_of
 
 
-def plain_text(s) -> str:
+def plain_text(s, oneline=False) -> str:
     """Превью текста без HTML-разметки: срезает теги и разэкранирует сущности.
-    Само напоминание уходит с форматированием; в списках показываем читаемо."""
+    Само напоминание уходит с форматированием; в списках показываем читаемо.
+    oneline=True дополнительно схлопывает любые пробелы/переносы в один пробел —
+    нужно для строк списка, иначе перенос внутри текста ломает раскладку."""
     if not s:
         return ""
     s = re.sub(r"<[^>]+>", "", s)   # убираем теги <b>, <i>, <a ...> и т.п.
-    return html.unescape(s)          # &amp; -> &, &lt; -> < и пр.
+    s = html.unescape(s)             # &amp; -> &, &lt; -> < и пр.
+    if oneline:
+        s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def next_run_str(app, rem_id, tz) -> str | None:
@@ -49,10 +54,36 @@ def target_str(r) -> str:
     return name_of(r["creator_id"], r["chat_id"])
 
 
+def format_line(r, pos, app=None) -> str:
+    """Компактная строка для общего списка: '#N 📌 [когда] текст (кому)'.
+    pos — порядковый номер в списке (совпадает с кнопкой #N)."""
+    tz = ZoneInfo(r["tz"] or DEFAULT_TZ)
+    who = target_str(r)
+    text = plain_text(r["text"], oneline=True)   # схлопываем переносы — строго 1 строка
+    # укорачиваем длинный текст, чтобы список оставался читаемым
+    if len(text) > 60:
+        text = text[:57] + "…"
+
+    if r["kind"] == "once":
+        when = dt.datetime.fromisoformat(r["run_at"]).strftime("%d.%m %H:%M")
+        return f"#{pos} 📌 [{when}] {text} · {who}"
+
+    if r["weekdays"]:
+        days = ",".join(WEEKDAY_NAMES[int(d)] for d in r["weekdays"].split(","))
+        sched = f"{days} {r['at_time']}"
+    elif r["interval_sec"]:
+        sched = f"кажд. {r['interval_sec'] // 86400}д {r['at_time']}"
+    else:
+        sched = f"ежедн. {r['at_time']}"
+    nxt = next_run_str(app, r["id"], tz)
+    tail = f" (ближ. {nxt})" if nxt else ""
+    return f"#{pos} 🔁 [{sched}]{tail} {text} · {who}"
+
+
 def format_reminder(r, app=None) -> str:
     tz = ZoneInfo(r["tz"] or DEFAULT_TZ)
     who = target_str(r)
-    text = plain_text(r["text"])
+    text = plain_text(r["text"], oneline=True)   # плоско, без переносов
 
     if r["kind"] == "once":
         when = dt.datetime.fromisoformat(r["run_at"]).strftime("%d.%m %H:%M")

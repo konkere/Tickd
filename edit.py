@@ -60,7 +60,10 @@ async def rm_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for j in context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}"):
         j.schedule_removal()
     log.info("Удалено #%s пользователем %s", rem_id, update.effective_user.id)
-    await q.edit_message_text(f"🗑 Удалено #{rem_id}.")
+    await q.edit_message_text(
+        f"🗑 Удалено #{rem_id}.",
+        reply_markup=kb([[btn("↩️ К списку", "list:back")]]),
+    )
 
 
 async def rm_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -72,6 +75,20 @@ async def rm_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             format_reminder(row, context.application), reply_markup=kb_item(rem_id)
         )
+
+
+async def open_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Тап по номеру #N в списке — раскрываем карточку в том же сообщении."""
+    q = update.callback_query
+    rem_id = int(q.data.split(":")[1])
+    row = draft_get(rem_id)
+    if row is None or not row["is_active"] or row["is_draft"]:
+        await q.answer("Напоминание не найдено", show_alert=True)
+        return
+    await q.answer()
+    await q.edit_message_text(
+        format_reminder(row, context.application), reply_markup=kb_item(rem_id)
+    )
 
 
 # ======================================================================
