@@ -13,19 +13,27 @@ from telegram.ext import (
 
 from config import (
     DEFAULT_TZ, log, WIZARD_TIMEOUT,
-    E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET,
+    E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET, E_SHIFT, E_SHIFT_MANUAL,
 )
 from db import db
 from drafts import draft_get, draft_set, finalize_targets
 from access import is_admin
 from formatting import format_reminder
-from keyboards import kb, btn, kb_item, kb_edit_menu, kb_target, KB_TIME
-from scheduler import schedule_reminder
+from keyboards import kb, btn, kb_item, kb_edit_menu, kb_target, KB_TIME, KB_SHIFT
+from scheduler import schedule_reminder, jobs_next_time
 
 
 # ======================================================================
 # УДАЛЕНИЕ из /list (с подтверждением, инлайн)
 # ======================================================================
+def _shiftable(row) -> bool:
+    """Сдвиг по датам осмыслен для разовых (двигаем run_at) и «каждые N
+    дней» (двигаем дату старта — всю сетку). У остальных видов сетка
+    абсолютная (день недели / число месяца / дата года) — их меняют
+    редактированием, а не сдвигом."""
+    return row["kind"] == "once" or bool(row["interval_sec"])
+
+
 def _owns(row, user) -> bool:
     """Менять/удалять может создатель или админ."""
     return row is not None and (row["creator_id"] == user.id or is_admin(user.id))
@@ -106,7 +114,7 @@ async def edit_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     with_target = update.effective_chat.type != "private"
     await q.edit_message_text(
         "Что меняем?\n\n" + format_reminder(row, context.application),
-        reply_markup=kb_edit_menu(rem_id, with_target),
+        reply_markup=kb_edit_menu(rem_id, with_target, with_shift=_shiftable(row)),
     )
     return E_MENU
 
@@ -128,6 +136,15 @@ async def edit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if what == "time":
         await q.edit_message_text("Новое время:", reply_markup=KB_TIME)
         return E_TIME
+
+    if what == "shift":
+        row = draft_get(rem_id)
+        what_moves = ("дату напоминания" if row["kind"] == "once"
+                      else "всю сетку срабатываний")
+        await q.edit_message_text(
+            f"На сколько дней сдвинуть {what_moves}?", reply_markup=KB_SHIFT
+        )
+        return E_SHIFT
 
     if what == "target":
         # начнём с текущего набора адресатов
@@ -251,6 +268,81 @@ async def _edit_apply_time(update, context, hhmm, via_callback):
     return ConversationHandler.END
 
 
+async def edit_shift(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    val = q.data.split(":", 1)[1]
+    if val == "manual":
+        await q.edit_message_text(
+            "На сколько дней сдвинуть? Пришли число со знаком:\n"
+            "например 7 (вперёд) или -3 (назад)"
+        )
+        return E_SHIFT_MANUAL
+    return await _edit_apply_shift(update, context, int(val), via_callback=True)
+
+
+async def edit_shift_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    txt = update.message.text.strip().replace("−", "-").replace("+", "")
+    try:
+        days = int(txt)
+        assert days != 0 and abs(days) <= 3650
+    except Exception:
+        await update.message.reply_text(
+            "Нужно целое число дней (не 0), например 7 или -3. Попробуй ещё:"
+        )
+        return E_SHIFT_MANUAL
+    return await _edit_apply_shift(update, context, days, via_callback=False)
+
+
+async def _edit_apply_shift(update, context, days, via_callback):
+    rem_id = context.user_data["edit_id"]
+    row = draft_get(rem_id)
+    tz = ZoneInfo(row["tz"] or DEFAULT_TZ)
+    delta = dt.timedelta(days=days)
+
+    async def reply(text, markup=None):
+        if via_callback:
+            await update.callback_query.edit_message_text(text, reply_markup=markup)
+        else:
+            await update.message.reply_text(text, reply_markup=markup)
+
+    if row["kind"] == "once":
+        new = dt.datetime.fromisoformat(row["run_at"])
+        if new.tzinfo is None:
+            new = new.replace(tzinfo=tz)
+        new += delta
+        if new <= dt.datetime.now(tz=tz):
+            await reply(
+                "Так напоминание окажется в прошлом. Введи другой сдвиг "
+                "(число дней, например 7 или -1):"
+            )
+            return E_SHIFT_MANUAL
+        draft_set(rem_id, run_at=new.isoformat())
+    else:
+        # «каждые N дней»: переякориваем сетку от ближайшего запланированного
+        # срабатывания — «+7» значит «следующее на неделю позже, дальше каждые
+        # N дней от него». Сдвиг сырой даты старта был бы контринтуитивен:
+        # если стартовая точка уже в прошлом, «+7» мог бы ПРИБЛИЗИТЬ ближайшее.
+        nxt = jobs_next_time(
+            context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}"))
+        base = (nxt.astimezone(tz).date() if nxt
+                else dt.date.fromisoformat(row["start_date"] or dt.date.today().isoformat()))
+        new_start = base + delta
+        # в прошлое можно: планировщик сдвинет вперёд кратно интервалу
+        draft_set(rem_id, start_date=new_start.isoformat())
+
+    row = draft_get(rem_id)
+    schedule_reminder(context.application, row)
+    sign = f"+{days}" if days > 0 else str(days)
+    log.info("Сдвиг #%s на %s дн.", rem_id, sign)
+    context.user_data.clear()
+    await reply(
+        f"✅ Сдвинуто на {sign} дн.\n\n" + format_reminder(row, context.application),
+        kb_item(rem_id),
+    )
+    return ConversationHandler.END
+
+
 async def edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rem_id = context.user_data["edit_id"]
     draft_set(rem_id, text=(update.message.text_html or "").strip())
@@ -301,11 +393,13 @@ def build_edit_handler() -> ConversationHandler:
     return ConversationHandler(
         entry_points=[CallbackQueryHandler(edit_open, pattern=r"^edit:\d+$")],
         states={
-            E_MENU: [CallbackQueryHandler(edit_menu, pattern=r"^ed:(time|text|target|back):")],
+            E_MENU: [CallbackQueryHandler(edit_menu, pattern=r"^ed:(time|text|target|shift|back):")],
             E_TIME: [CallbackQueryHandler(edit_time, pattern=r"^time:")],
             E_TIME_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_time_manual)],
             E_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_text)],
             E_TARGET: [CallbackQueryHandler(edit_target, pattern=r"^tg:")],
+            E_SHIFT: [CallbackQueryHandler(edit_shift, pattern=r"^shift:")],
+            E_SHIFT_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_shift_manual)],
             ConversationHandler.TIMEOUT: [
                 MessageHandler(filters.ALL, edit_timeout),
                 CallbackQueryHandler(edit_timeout),

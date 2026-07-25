@@ -89,10 +89,10 @@ async def fire(context: ContextTypes.DEFAULT_TYPE):
             (row["chat_id"],),
         ).fetchall()
         con.close()
-        tags = " ".join(mention(m["user_id"], m["first_name"]) for m in members)
+        tags = ", ".join(mention(m["user_id"], m["first_name"]) for m in members)
     elif target == "ids" and row["target_ids"]:
         ids = [int(x) for x in row["target_ids"].split(",") if x]
-        tags = " ".join(mention(uid, name_of(uid, row["chat_id"])) for uid in ids)
+        tags = ", ".join(mention(uid, name_of(uid, row["chat_id"])) for uid in ids)
     else:  # legacy 'self' или пусто
         tags = mention(row["creator_id"], name_of(row["creator_id"], row["chat_id"]))
 

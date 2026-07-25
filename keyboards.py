@@ -144,11 +144,21 @@ def kb_list(page_ids, page, total_pages, start_pos):
     return kb(rows) if rows else None
 
 
-def kb_edit_menu(rem_id, with_target=False):
+def kb_edit_menu(rem_id, with_target=False, with_shift=False):
     rows = [
         [btn("🕒 Время", f"ed:time:{rem_id}"), btn("📝 Текст", f"ed:text:{rem_id}")],
     ]
+    if with_shift:
+        rows.append([btn("⏩ Сдвинуть дату", f"ed:shift:{rem_id}")])
     if with_target:
         rows.append([btn("👤 Кому", f"ed:target:{rem_id}")])
     rows.append([btn("↩️ Назад", f"ed:back:{rem_id}")])
     return kb(rows)
+
+
+KB_SHIFT = kb([
+    [btn("+1 день", "shift:1"), btn("+2 дня", "shift:2"), btn("+3 дня", "shift:3")],
+    [btn("+7 дней", "shift:7"), btn("−1 день", "shift:-1")],
+    [btn("🔢 Свой сдвиг", "shift:manual")],
+    [btn("✖️ Отмена", "cancel")],
+])

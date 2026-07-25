@@ -107,4 +107,4 @@ WEEKDAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 ) = range(15)
 
 # Состояния визарда редактирования
-(E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET) = range(100, 105)
+(E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET, E_SHIFT, E_SHIFT_MANUAL) = range(100, 107)
