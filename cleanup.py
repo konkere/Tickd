@@ -4,6 +4,8 @@
 Зависит от config и db.
 """
 
+from telegram import Message
+from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import MessageHandler, filters
 
@@ -89,13 +91,28 @@ def _track_msg(update, context, msg):
         dialog(update, context).setdefault("messages", set()).add(msg.message_id)
 
 
+class _DialogInput(filters.MessageFilter):
+    """В группе принимаем обычный ввод и явные ответы самому Tickd."""
+
+    def filter(self, message: Message) -> bool:
+        if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+            return True
+        reply = message.reply_to_message
+        if reply is None:
+            return message.external_reply is None
+        return reply.from_user is not None and reply.from_user.id == message.get_bot().id
+
+
+_TEXT_INPUT = filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & _DialogInput()
+
+
 def text_step(callback):
     """Только новый ответ пользователя на активном текстовом шаге диалога."""
     async def tracked(update, context):
         _track_msg(update, context, update.message)
         return await callback(update, context)
 
-    return MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, tracked)
+    return MessageHandler(_TEXT_INPUT, tracked)
 
 
 async def dialog_reply(update, context, text, **kwargs):

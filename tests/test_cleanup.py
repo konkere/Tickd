@@ -25,6 +25,8 @@ BOT = {"id": 123, "is_bot": True, "first_name": "Tickd", "username": "tickd_bot"
 
 
 class CleanupTests(unittest.IsolatedAsyncioTestCase):
+    group_type = "supergroup"
+
     async def asyncSetUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", str(Path(folder) / "test.db")))
@@ -58,7 +60,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.serial += 1
         data = {
             "message_id": self.serial, "date": int(self.now.timestamp()),
-            "chat": {"id": chat, "type": "private" if chat > 0 else "supergroup"},
+            "chat": {"id": chat, "type": "private" if chat > 0 else self.group_type},
             "from": user, "text": text,
         }
         self.messages[chat, self.serial] = data
@@ -154,6 +156,85 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
     async def editor(self, field, chat=1):
         await self.steps("/list", ">open:1", ">edit:1", ">ed:" + field + ":1", chat=chat)
+
+    async def reply_to_member(self, text, rem):
+        question = await self.step("Вопрос", chat=-1, user=2)
+        before = dict(drafts.draft_get(rem))
+        jobs = {job.id for job in self.queue.jobs()}
+        messages = set(self.messages)
+        reply = await self.step(text, chat=-1, reply_to_message=self.messages[question])
+        self.assertEqual(dict(drafts.draft_get(rem)), before)
+        self.assertEqual(set(self.messages), messages | {reply})
+        # Посторонний ответ не должен даже продлевать таймаут текущего шага.
+        self.assertEqual({job.id for job in self.queue.jobs()}, jobs)
+        return {question, reply}
+
+    async def test_group_replies_during_creation(self):
+        cleanup.cleanup_set(-1, True)
+        cases = [
+            (">kind:once", ">date:manual", "15.01.2099", ">time:manual", "09:05"),
+            (">kind:repeat", ">period:ndays", "7", ">sd:manual", "15.01.2026", ">time:09:00"),
+            (">kind:repeat", ">period:monthly", ">md:manual", "20", ">time:09:00"),
+            (">kind:repeat", ">period:yearly", "29.02", ">time:09:00"),
+        ]
+        keep = set()
+        for rem, actions in enumerate(cases, 1):
+            await self.step("/remind", chat=-1)
+            for action in (*actions, "Saved"):
+                if not action.startswith(">"):
+                    # Даже корректная дата или число могут быть частью переписки.
+                    keep.update(await self.reply_to_member(action, rem))
+                await self.step(action, chat=-1)
+            await self.steps(">tg:all", ">tg:done", chat=-1)
+            self.assertEqual(drafts.draft_get(rem)["text"], "Saved")
+            self.assertTrue(drafts.draft_get(rem)["is_active"])
+            await self.expire()
+            self.assertEqual(set(self.messages), keep)
+
+    async def test_group_replies_during_edit(self):
+        cleanup.cleanup_set(-1, True)
+        self.insert(chat=-1, interval_sec=86400)
+        keep = set()
+        for field, reply, value in (("text", "ordinary reply", "New"),
+                                    ("time", "12:30", "08:00"), ("shift", "7", "+2")):
+            with self.subTest(field=field):
+                await self.editor(field, chat=-1)
+                if field != "text":
+                    await self.step(f">{field}:manual", chat=-1)
+                keep.update(await self.reply_to_member(reply, 1))
+                entry = await self.step(value, chat=-1)
+                self.assertIn(entry, self.deleted)
+                self.timer(self.last(-1))
+                await self.expire()
+                self.assertEqual(set(self.messages), keep)
+        self.assertEqual(drafts.draft_get(1)["text"], "New")
+        self.assertEqual(drafts.draft_get(1)["at_time"], "08:00")
+
+    async def test_group_reply_to_tickd_without_cleanup(self):
+        self.group_type = "group"
+        self.insert(chat=-1)
+        await self.editor("text", chat=-1)
+        prompt = self.messages[self.last(-1)]
+        await self.reply_to_member("ordinary reply", 1)
+        await self.step("New", chat=-1, reply_to_message=prompt)
+        self.assertEqual(drafts.draft_get(1)["text"], "New")
+        await self.expire()
+        self.assertFalse(self.deleted)
+
+    async def test_group_replies_survive_timeout(self):
+        cleanup.cleanup_set(-1, True)
+        await self.steps("/remind", ">kind:repeat", ">period:ndays", chat=-1)
+        keep = await self.reply_to_member("не число", 1)
+        other_bot = self.message(-1, dict(BOT, id=456, username="other_bot"), "Question")
+        keep.add((-1, other_bot["message_id"]))
+        keep.add(await self.step("7", chat=-1, reply_to_message=other_bot))
+        origin = {"type": "hidden_user", "sender_user_name": "Test", "date": 1234567890}
+        keep.add(await self.step("8", chat=-1, external_reply={"origin": origin}))
+        self.assertIsNone(drafts.draft_get(1)["interval_sec"])
+        await self.timeout()
+        await self.expire()
+        self.assertIsNone(drafts.draft_get(1))
+        self.assertEqual(set(self.messages), keep)
 
     async def test_edit_text_preserves_html_and_notification(self):
         self.insert()
