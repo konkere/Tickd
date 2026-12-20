@@ -1,6 +1,6 @@
 """
 Форматирование напоминаний для отображения.
-Зависит от config и db.
+Зависит от config, db и scheduler.
 """
 
 import datetime as dt
@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from config import DEFAULT_TZ, WEEKDAY_NAMES
 from db import name_of
+from scheduler import jobs_next_time
 
 
 def plain_text(s, oneline=False) -> str:
@@ -54,22 +55,10 @@ def _month_day_of(r):
 
 
 def next_run_str(app, rem_id, tz, always_year=False) -> str | None:
-    jobs = app.job_queue.get_jobs_by_name(f"rem_{rem_id}")
-    if not jobs:
+    when = jobs_next_time(app.job_queue.get_jobs_by_name(f"rem_{rem_id}"))
+    if when is None:
         return None
-    # у monthly-напоминаний может быть два джоба (основной + страховка на
-    # последний день месяца) — берём ближайшее время из всех
-    times = []
-    for job in jobs:
-        # PTB 21+ -> Job.next_t; старые версии -> apscheduler next_run_time
-        nxt = getattr(job, "next_t", None)
-        if nxt is None:
-            nxt = getattr(getattr(job, "job", None), "next_run_time", None)
-        if nxt is not None:
-            times.append(nxt)
-    if not times:
-        return None
-    when = min(times).astimezone(tz)
+    when = when.astimezone(tz)
     # год показываем для ежегодных всегда, для остальных — если ближайшее
     # срабатывание выпало не на текущий год (напр. месячное в конце декабря)
     if always_year or when.year != dt.datetime.now(tz=tz).year:

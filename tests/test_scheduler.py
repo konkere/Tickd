@@ -15,7 +15,9 @@ from telegram.ext import Application, ExtBot, JobQueue
 
 with patch.dict(os.environ, BOT_TOKEN="123:offline"), patch("dotenv.load_dotenv"):
     import bot
+    import commands
     import db
+    import formatting
     import scheduler
 
 
@@ -43,6 +45,7 @@ class RestoreTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(scheduler, "DEFAULT_TZ", "Europe/Moscow"))
         clock = Mock(wraps=dt, datetime=Clock, timezone=dt.timezone)
         self.enterContext(patch.object(scheduler, "dt", clock))
+        self.enterContext(patch.object(formatting, "dt", clock))
         self.enterContext(patch("apscheduler.schedulers.base.datetime", Clock))
         self.enterContext(patch("apscheduler.executors.base_py3.datetime", Clock))
         self.enterContext(patch.object(JobQueue, "_tz_now", lambda q: Clock.now(q.scheduler.timezone)))
@@ -142,6 +145,57 @@ class RestoreTests(unittest.IsolatedAsyncioTestCase):
         )
         for message in messages:
             self.assertEqual("пропущено" in message, catchup)
+
+    def check_display(self, key, expected):
+        row = scheduler.draft_get(key)
+        listing, _ = commands.build_list(row["chat_id"], self.app)
+        card = formatting.format_reminder(row, self.app)
+        self.assertIn(f"(ближ. {expected})", listing)
+        self.assertIn(f"⏭ ближайшее: {expected}\n", card)
+
+    async def test_display_skips_idle_month_end_and_matches_delivery(self):
+        key = self.insert("day-29", month_day=29)
+        jan = DUE.replace(month=1, day=30)
+        await self.restart(jan)
+        self.assertEqual(dt.datetime.fromisoformat(scheduler.draft_get(key)["next_run_at"]), DUE)
+        self.check_display(key, "28.02 08:00")
+        await self.advance(jan.replace(day=31))
+        self.send.assert_not_awaited()
+        self.check_display(key, "28.02 08:00")
+        await self.advance(DUE)
+        self.send.assert_awaited_once()
+        self.check_next(key, DUE.replace(month=3, day=29))
+        self.check_display(key, "29.03 08:00")
+
+    async def test_display_uses_leap_day_for_short_month(self):
+        key = self.insert("day-30", month_day=30)
+        await self.restart(DUE.replace(year=2028, month=1, day=31, hour=7))
+        self.check_display(key, "29.02 08:00")
+
+    async def test_display_excludes_catchup_timer(self):
+        key = self.insert("daily", DUE)
+        await self.restart(AFTER)
+        self.assertEqual(len(self.catchups()), 1)
+        self.check_display(key, "01.03 08:00")
+        await self.deliver()
+        self.check_display(key, "01.03 08:00")
+
+    async def test_display_preserves_local_time_and_year(self):
+        key = self.insert("daily", tz="Asia/Novosibirsk", at_time="00:15")
+        await self.restart(dt.datetime(2026, 12, 31, 18, tzinfo=TZ))
+        self.check_display(key, "01.01.2027 00:15")
+        await self.advance(dt.datetime(2027, 1, 1, 0, 15, tzinfo=ZoneInfo("Asia/Novosibirsk")))
+        await self.restart(dt.datetime(2027, 1, 1, 18, tzinfo=TZ))
+        self.check_display(key, "02.01 00:15")
+
+    async def test_display_annual_includes_year_and_omits_missing_job(self):
+        key = self.insert("annual", year_date="02-29")
+        await self.restart(BEFORE)
+        self.check_display(key, "28.02.2027 08:00")
+        self.jobs(key)[0].schedule_removal()
+        listing, _ = commands.build_list(1, self.app)
+        self.assertNotIn("ближ.", listing)
+        self.assertNotIn("ближайшее", formatting.format_reminder(scheduler.draft_get(key), self.app))
 
     async def test_regular_delivery_and_restart(self):
         schedules = self.add_schedules(DUE)
