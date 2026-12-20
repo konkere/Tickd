@@ -1,5 +1,6 @@
 """Полный цикл обработки Update с временной SQLite и локальной заменой Bot API."""
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from telegram import Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, JobQueue
 from telegram.request import HTTPXRequest
 
@@ -703,6 +704,18 @@ class NetworkTests(TelegramCase):
         await self.step("Saved")
         self.assertEqual(drafts.draft_get(1)["text"], "Saved")
 
+    async def test_network_question_sent_without_response(self):
+        # При потере первого ответа Telegram ID вообще не поступает боту.
+        with self.failure("sendMessage", after=True):
+            await self.step("/remind")
+        question = self.last()
+        self.assertNotIn(1, self.app.user_data[1])
+        self.assertIsNone(drafts.draft_get(1))
+        await self.step("/cancel")
+        self.assertEqual(self.last(), question)  # Нет ответа «Отменено.»
+        await self.expire()
+        self.assertEqual(set(self.messages), {question})
+
     async def test_network_prompt_recovery_and_timeout(self):
         self.insert()
         await self.step("/remind")
@@ -783,3 +796,296 @@ class NetworkTests(TelegramCase):
         self.assertEqual(drafts.draft_get(1)["text"], "Saved")
         self.assertEqual(drafts.draft_get(2)["text"], "Group")
         await self.check_closed()
+
+
+class CancelTests(TelegramCase):
+    @contextmanager
+    def delete_errors(self, key, *errors):
+        """Отказ только для указанного сообщения, остальные запросы штатные."""
+        calls = []
+
+        async def request(client, url, request_data=None, **kwargs):
+            if url.endswith("/deleteMessage"):
+                args = request_data.parameters
+                if (args["chat_id"], args["message_id"]) == key:
+                    calls.append(key)
+                    if len(calls) <= len(errors):
+                        raise errors[len(calls) - 1]
+            return await self.request(url, request_data, **kwargs)
+
+        with patch.object(HTTPXRequest, "do_request", request):
+            yield calls
+
+    async def test_cancel_group_question(self):
+        cleanup.cleanup_set(-1, True)
+        for group in ("group", "supergroup"):
+            self.group_type = group
+            for action in ("/cancel", "/cancel@tickd_bot", ">cancel"):
+                with self.subTest(group=group, action=action):
+                    with self.assertLogs("tickd", "INFO") as logs:
+                        command = await self.step("/remind", chat=-1)
+                        question = self.last(-1)
+                        state = self.app.user_data[1][-1]
+                        self.assertEqual(self.messages[question]["text"], "Что создаём?")
+                        self.assertEqual(state["messages"], {question[1]})
+                        self.assertEqual(state["keyboard_id"], question[1])
+                        with self.delete_errors(question) as calls:
+                            cancel = await self.step(action, chat=-1)
+                            self.assertEqual(calls, [question])
+                            self.assertNotIn(question, self.messages)
+                            self.assertIsNone(drafts.draft_get(state["draft_id"]))
+                            self.assertNotIn(-1, self.app.user_data[1])
+                            self.timer(command)
+                            if action.startswith("/"):
+                                self.timer(cancel)
+                            self.assertEqual(self.messages[self.last(-1)]["text"], "Отменено.")
+                            self.timer(self.last(-1))
+                            await self.expire()
+                            self.assertEqual(calls, [question])
+                            self.assertFalse(self.messages)
+                    source = "button" if action == ">cancel" else "command"
+                    self.assertIn(f"keyboard_id={question[1]}", logs.output[0])
+                    self.assertIn("tracked=True", logs.output[0])
+                    self.assertIn(f"source={source}", logs.output[-1])
+                    self.assertIn("dialog=create", logs.output[-1])
+                    self.assertIn(f"keyboard_id={question[1]}", logs.output[-1])
+                    self.assertIn("tracked=True", logs.output[-1])
+                    self.assertIn("result=deleted", logs.output[-1])
+                    self.assertTrue(all(r.levelname == "INFO" for r in logs.records))
+
+    async def test_cancel_untracked_and_disabled(self):
+        for mode in ("untracked", "disabled"):
+            cleanup.cleanup_set(1, True)
+            await self.step("/remind")
+            question = self.last()
+            if mode == "untracked":
+                self.app.user_data[1][1]["messages"].clear()
+            else:
+                cleanup.cleanup_set(1, False)
+            with self.delete_errors(question) as calls, self.assertLogs("tickd", "INFO") as logs:
+                await self.step("/cancel")
+                await self.expire()
+            self.assertFalse(calls)
+            self.assertIn(question, self.messages)
+            self.assertIn("result=" + mode, logs.output[-1])
+            self.assertNotIn("deleteMessage", " ".join(logs.output))
+
+    async def test_cancel_during_delivery_and_new_dialog(self):
+        cleanup.cleanup_set(-1, True)
+        self.insert(chat=-1)
+        await self.step("/remind", chat=-1)
+        old = self.last(-1)
+        await self.run_job(self.queue.get_jobs_by_name("rem_1")[0])
+        notification = self.last(-1)
+        comment = await self.step("ordinary", chat=-1, user=2)
+        with self.delete_errors(old, TimedOut()) as calls:
+            await self.step("/cancel", chat=-1)
+            await self.step("/remind", chat=-1)
+            new = self.last(-1)
+            await self.run_job(self.timer(old, 5))
+            self.assertEqual(calls, [old, old])
+            self.assertIn(new, self.messages)
+            self.assertNotIn(old, self.messages)
+            await self.step(">cancel", chat=-1)
+        await self.expire()
+        self.assertEqual(set(self.messages), {comment, notification})
+
+    async def test_cancel_after_cleanup_enabled_mid_dialog(self):
+        # Реальный переход настроек. У ранее отправленного вопроса есть ID,
+        # но в момент его отправки удаление не было разрешено.
+        await self.step("/cleanup off", chat=-1)
+        command = await self.step("/remind", chat=-1)
+        question = self.last(-1)
+        state = self.app.user_data[1][-1]
+        self.assertEqual(state["keyboard_id"], question[1])
+        self.assertNotIn(question[1], state.get("messages", ()))
+        await self.steps("/cleanup on", "/cancel", chat=-1)
+        await self.expire()
+        self.assertIn(question, self.messages)
+        self.assertIn(command, self.messages)
+
+    async def test_acceptance_delivery_before_wizard(self):
+        await self.acceptance_flow("before")
+
+    async def test_acceptance_delivery_while_sending(self):
+        await self.acceptance_flow("sending")
+
+    async def test_acceptance_delivery_before_send_response(self):
+        await self.acceptance_flow("sent")
+
+    async def test_acceptance_delivery_after_wizard(self):
+        await self.acceptance_flow("after")
+
+    async def acceptance_flow(self, timing):
+        # Как на Кадате: очистка включена по умолчанию, без строки в settings.
+        self.enterContext(patch.object(cleanup, "CLEANUP_DEFAULT", True))
+        rem = self.insert(chat=-1, interval_sec=259200, at_time="22:30", text="Штатное")
+        scheduled, = self.queue.get_jobs_by_name(f"rem_{rem}")
+        await self.steps("/remind", ">kind:once", ">date:1", ">time:manual", "25:61",
+                         "22:43", "Тест А", ">tg:1", ">tg:done", chat=-1)
+        await self.steps("/list", ">open:2", ">edit:2", ">ed:text:2", chat=-1)
+        keep = await self.reply_to_member("Ответ собеседнику", 2)
+        await self.step("Тест Б", chat=-1)
+        keep.add(await self.step("Контрольная реплика", chat=-1))
+        await self.step("/list", chat=-1)
+        self.assertIn("Тест Б", self.messages[self.last(-1)]["text"])
+        self.assertEqual(self.app.update_processor.max_concurrent_updates, 1)
+
+        async def deliver():
+            await scheduled.run(self.app)
+            self.assertEqual(self.errors, [])
+            key = self.last(-1)
+            self.assertIn("Штатное", self.messages[key]["text"])
+            keep.add(key)
+
+        attempts = []
+
+        async def request(client, url, request_data=None, **kwargs):
+            params = request_data.parameters
+            prompt = url.endswith("/sendMessage") and params["text"] == "Что создаём?"
+            if prompt and timing == "sending":
+                await asyncio.create_task(deliver())
+            result = await self.request(url, request_data, **kwargs)
+            if prompt and timing == "sent":
+                # Telegram уже создал вопрос, но PTB ещё ждёт ответ.
+                await asyncio.create_task(deliver())
+            if url.endswith("/deleteMessage"):
+                attempts.append((params["chat_id"], params["message_id"]))
+            return result
+
+        with patch.object(HTTPXRequest, "do_request", request):
+            if timing == "before":
+                await deliver()
+                self.now += dt.timedelta(seconds=13.602)
+            await self.step("/remind", chat=-1)
+            if timing == "after":
+                await deliver()
+            self.assertEqual(sum(v["text"].startswith("⏰") for v in self.messages.values()), 1)
+            question, = [k for k, v in self.messages.items() if v["text"] == "Что создаём?"]
+            state = self.app.user_data[1][-1]
+            self.assertEqual(state["keyboard_id"], question[1])
+            self.assertEqual(state["messages"], {question[1]})
+            await self.step("/cancel", chat=-1)
+            self.assertEqual(attempts, [question])
+            self.assertNotIn(question, self.messages)
+            self.assertEqual(self.messages[self.last(-1)]["text"], "Отменено.")
+            self.assertIsNone(drafts.draft_get(state["draft_id"]))
+            await self.expire()
+            self.assertEqual(set(self.messages), keep)
+        await self.run_job(self.queue.get_jobs_by_name("rem_2")[0])
+        self.assertIn("Тест Б", self.messages[self.last(-1)]["text"])
+        keep.add(self.last(-1))
+        await self.expire()
+        self.assertEqual(set(self.messages), keep)
+
+    async def test_cancel_edit_keeps_only_final_card(self):
+        self.insert()
+        for action, result in (("/cancel", "deleted"), (">cancel", "kept")):
+            await self.editor("time")
+            card = self.last()
+            with self.assertLogs("tickd", "INFO") as logs:
+                await self.step(action)
+            self.assertIn("dialog=edit", logs.output[-1])
+            self.assertIn(f"keyboard_id={card[1]}", logs.output[-1])
+            self.assertIn("result=" + result, logs.output[-1])
+            self.assertEqual(card in self.messages, action == ">cancel")
+            self.timer(self.last())
+            await self.expire()
+            self.assertFalse(self.messages)
+        self.assertEqual(drafts.draft_get(1)["at_time"], "11:00")
+
+    async def test_cancel_transient_error_retries_only_question(self):
+        cleanup.cleanup_set(-1, True)
+        for error, delay in ((NetworkError("private"), 5), (TimedOut(), 5), (RetryAfter(17), 17)):
+            with self.subTest(error=type(error).__name__):
+                await self.step("/remind", chat=-1)
+                question = self.last(-1)
+                with self.delete_errors(question, error) as calls, self.assertLogs("tickd") as logs:
+                    await self.step("/cancel", chat=-1)
+                    self.assertEqual(calls, [question])
+                    self.assertIn(question, self.messages)
+                    self.assertNotIn(-1, self.app.user_data[1])
+                    reply = self.last(-1)
+                    self.assertEqual(self.messages[reply]["text"], "Отменено.")
+                    self.timer(reply)
+                    await self.run_job(self.timer(question, delay))
+                    self.assertNotIn(question, self.messages)
+                    self.assertEqual(self.last(-1), reply)
+                    await self.expire()
+                    self.assertFalse(self.messages)
+                    self.assertEqual(calls, [question, question])
+                self.assertIn("WARNING:tickd:", logs.output[0])
+                self.assertIn("deleteMessage", logs.output[0])
+                self.assertIn(type(error).__name__, logs.output[0])
+                self.assertIn(f"message_id={question[1]}", logs.output[0])
+                self.assertIn("result=retry", logs.output[1])
+                self.assertIn("result=deleted", logs.output[-1])
+                self.assertNotIn("private", " ".join(logs.output))
+
+    async def test_cancel_permanent_failure_safe_log(self):
+        secret = "123:offline скрытая реплика\nподдельный журнал"
+        for error in (Forbidden(secret), BadRequest(secret), BadRequest("Message to delete not found")):
+            await self.step("/remind")
+            question = self.last()
+            with self.delete_errors(question, error) as calls, self.assertLogs("tickd") as logs:
+                await self.step(">cancel")
+                await self.expire()
+            self.assertEqual(calls, [question])
+            self.assertIn(question, self.messages)
+            self.assertIn("result=failed", logs.output[-1])
+            self.assertIn("WARNING:tickd:", logs.output[0])
+            self.assertIn(type(error).__name__, logs.output[0])
+            if "not found" in str(error):
+                self.assertIn("сообщение не найдено", logs.output[0])
+            for value in ("123:offline", "скрытая", "поддельный", "Что создаём?", "Отменено."):
+                self.assertNotIn(value, " ".join(logs.output))
+
+    async def test_cancel_retry_limit_and_cleanup_off(self):
+        for disable in (False, True):
+            cleanup.cleanup_set(1, True)
+            await self.step("/remind")
+            question = self.last()
+            with self.delete_errors(question, TimedOut(), TimedOut()) as calls:
+                await self.step(">cancel")
+                job = self.timer(question, 5)
+                if disable:
+                    cleanup.cleanup_set(1, False)
+                await self.run_job(job)
+                self.assertEqual(len(calls), 1 if disable else 2)
+                self.assertFalse(self.queue.get_jobs_by_name("del_%s_%s" % question))
+                self.assertIn(question, self.messages)
+
+    async def test_cancel_lost_delete_response(self):
+        await self.step("/remind")
+        question = self.last()
+        # Удаление состоялось, ответ потерян. Повтор получает отказ от API.
+        with self.delete_errors(question, TimedOut(), BadRequest("Message to delete not found")) as calls:
+            await self.step("/cancel")
+            self.messages.pop(question)
+            with self.assertLogs("tickd", "WARNING") as logs:
+                await self.run_job(self.timer(question, 5))
+            self.assertIn("сообщение не найдено", logs.output[0])
+            self.assertEqual(calls, [question, question])
+            self.assertFalse(self.queue.get_jobs_by_name("del_%s_%s" % question))
+        await self.expire()
+        self.assertFalse(self.messages)
+
+    async def test_cancel_negative_delete_result(self):
+        await self.step("/remind")
+        with patch.object(type(self.app.bot), "delete_message", return_value=False) as delete:
+            with self.assertLogs("tickd") as logs:
+                await self.step("/cancel")
+        delete.assert_awaited_once()
+        self.assertIn("WARNING:tickd:", logs.output[0])
+        self.assertIn("result=failed", logs.output[-1])
+
+    async def test_delayed_cleanup_warning_and_timeout(self):
+        command = await self.step("/remind")
+        with self.assertLogs("tickd", "INFO") as logs:
+            await self.timeout()
+            self.forbidden.add(command)
+            await self.expire()
+        self.assertNotIn("source=", " ".join(logs.output))
+        self.assertIn("WARNING:tickd:", logs.output[-1])
+        self.assertIn("Forbidden", logs.output[-1])
+        self.assertEqual(set(self.messages), {command})

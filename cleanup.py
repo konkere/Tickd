@@ -8,7 +8,7 @@ from functools import wraps
 
 from telegram import Message
 from telegram.constants import ChatType
-from telegram.error import TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler, MessageHandler, filters
 
 from config import CLEANUP_DEFAULT, CLEANUP_DELAY_SERVICE, log
@@ -38,18 +38,52 @@ def cleanup_set(chat_id, value: bool):
     con.close()
 
 
-async def _delete(bot, chat_id, message_id):
+def _delete_failure(exc):
+    """Безопасная причина и пауза для временного сбоя. Не печатаем ответ API."""
+    if isinstance(exc, RetryAfter):
+        return "лимит Telegram", max(1, exc.retry_after)
+    if isinstance(exc, Forbidden):
+        return "доступ запрещён", None
+    # В PTB BadRequest тоже наследуется от NetworkError.
+    if isinstance(exc, BadRequest):
+        if str(exc).casefold() == "message to delete not found":
+            return "сообщение не найдено", None
+        if str(exc).casefold() == "message can't be deleted":
+            return "удаление запрещено", None
+        return "запрос отклонён", None
+    if isinstance(exc, NetworkError):
+        return "сетевой сбой", 5
+    return "ошибка Telegram", None
+
+
+async def _delete(context, chat_id, message_id, *, allow_retry=False):
     try:
-        await bot.delete_message(chat_id, message_id)
+        deleted = await context.bot.delete_message(chat_id, message_id)
     except TelegramError as exc:
-        # Уже удалено, истёк срок или в группе не дали достаточно прав.
-        log.debug("Не удалил %s/%s: %s", chat_id, message_id, type(exc).__name__)
+        reason, delay = _delete_failure(exc)
+        retry = False
+        if allow_retry and delay is not None:
+            retry = schedule_delete(context, chat_id, message_id, delay, retry=True)
+        log.warning(
+            "deleteMessage chat_id=%s message_id=%s %s (%s) retry_delay=%s",
+            chat_id, message_id, type(exc).__name__, reason, delay if retry else None,
+        )
+        return "retry" if retry else "failed"
+    if not deleted:
+        log.warning("deleteMessage chat_id=%s message_id=%s нет подтверждения удаления",
+                    chat_id, message_id)
+        return "failed"
+    return "deleted"
 
 
 async def _del_job(context):
-    chat_id, message_id = context.job.data
+    chat_id, message_id, retry = context.job.data
+    result = "disabled"
     if cleanup_enabled(chat_id):
-        await _delete(context.bot, chat_id, message_id)
+        result = await _delete(context, chat_id, message_id)
+    if retry:
+        log.info("Повтор deleteMessage chat_id=%s message_id=%s result=%s",
+                 chat_id, message_id, result)
 
 
 def _cancel_timer(context, chat_id, message_id):
@@ -59,15 +93,17 @@ def _cancel_timer(context, chat_id, message_id):
     return name
 
 
-def schedule_delete(context, chat_id, message_id, delay=CLEANUP_DELAY_SERVICE):
-    """Отсчитываем срок от последнего изменения сообщения, включая кнопки."""
+def schedule_delete(context, chat_id, message_id, delay=CLEANUP_DELAY_SERVICE, *, retry=False) -> bool:
+    """Отсчитываем срок от последнего изменения. Возвращаем, создан ли таймер."""
     if message_id is None:
-        return
+        return False
     name = _cancel_timer(context, chat_id, message_id)
-    if cleanup_enabled(chat_id):
-        context.job_queue.run_once(
-            _del_job, when=delay, data=(chat_id, message_id), name=name,
-        )
+    if not cleanup_enabled(chat_id):
+        return False
+    context.job_queue.run_once(
+        _del_job, when=delay, data=(chat_id, message_id, retry), name=name,
+    )
+    return True
 
 
 async def try_telegram(action, request):
@@ -190,10 +226,32 @@ def begin_edit(update, context):
     _track_msg(update, context, msg)
 
 
-async def finish_dialog(update, context, *, keep=None):
+async def finish_dialog(update, context, *, keep=None, cancelled=False):
     """Забываем только этот диалог. Итоговая карточка живёт по своему таймеру."""
     chat_id = update.effective_chat.id
     state = context.user_data.pop(chat_id, {})
-    for message_id in state.get("messages", ()):
-        if message_id != keep and cleanup_enabled(chat_id):
-            await _delete(context.bot, chat_id, message_id)
+    messages = state.get("messages", ())
+    keyboard = state.get("keyboard_id")
+    result = "untracked"
+    if cancelled and keyboard not in messages and not cleanup_enabled(chat_id):
+        result = "disabled"
+    for message_id in messages:
+        if message_id == keep:
+            outcome = "kept"
+        elif not cleanup_enabled(chat_id):
+            outcome = "disabled"
+        else:
+            # Только клавиатуру отменённого диалога можно удалить повторно.
+            outcome = await _delete(
+                context, chat_id, message_id, allow_retry=cancelled and message_id == keyboard,
+            )
+        if message_id == keyboard:
+            result = outcome
+    if cancelled:
+        log.info(
+            "Ручная отмена dialog=%s source=%s chat_id=%s user_id=%s "
+            "keyboard_id=%s tracked=%s messages=%d result=%s",
+            "edit" if "edit_id" in state else "create",
+            "button" if update.callback_query else "command", chat_id, update.effective_user.id,
+            keyboard, keyboard in messages, len(messages), result,
+        )

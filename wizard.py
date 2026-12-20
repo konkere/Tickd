@@ -99,8 +99,10 @@ async def wiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if prompt is None:
         return ConversationHandler.END
     rem_id = draft_create(chat.id, user.id)
-    dialog(update, context)["draft_id"] = rem_id
-    log.info("/remind: визард открыт пользователем %s в чате %s", user.id, chat.id)
+    state = dialog(update, context)
+    state["draft_id"] = rem_id
+    log.info("/remind: визард открыт пользователем %s в чате %s keyboard_id=%s tracked=%s",
+             user.id, chat.id, prompt.message_id, prompt.message_id in state.get("messages", ()))
     return S_KIND
 
 
@@ -110,7 +112,7 @@ async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rem_id = dialog(update, context).get("draft_id")
     if rem_id:
         draft_discard(rem_id)
-    return await _close_wizard(update, context, "Отменено.")
+    return await _close_wizard(update, context, "Отменено.", cancelled=True)
 
 
 async def on_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -461,8 +463,8 @@ async def _finish(update, context):
     return await _close_wizard(update, context, "✅ Готово!\n\n" + summary)
 
 
-async def _close_wizard(update, context, text):
-    await finish_dialog(update, context)
+async def _close_wizard(update, context, text, *, cancelled=False):
+    await finish_dialog(update, context, cancelled=cancelled)
     m = await try_telegram("итог создания", context.bot.send_message(
         update.effective_chat.id, text
     ))

@@ -110,7 +110,7 @@ async def open_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ======================================================================
 # РЕДАКТИРОВАНИЕ из /list (мини-визард)
 # ======================================================================
-async def _finish_edit(update, context, text, markup=None):
+async def _finish_edit(update, context, text, markup=None, *, cancelled=False):
     keep = None
     if update.callback_query:
         card = await try_telegram("итог редактирования (editMessageText)", service_edit(
@@ -122,7 +122,7 @@ async def _finish_edit(update, context, text, markup=None):
         await try_telegram("итог редактирования (sendMessage)", service_reply(
             update, context, text, reply_markup=markup
         ))
-    await finish_dialog(update, context, keep=keep)
+    await finish_dialog(update, context, keep=keep, cancelled=cancelled)
     return ConversationHandler.END
 
 
@@ -385,9 +385,10 @@ async def edit_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         row = draft_get(rem_id)
         if row:
             return await _finish_edit(
-                update, context, format_reminder(row, context.application), kb_item(rem_id)
+                update, context, format_reminder(row, context.application), kb_item(rem_id),
+                cancelled=True,
             )
-    return await _finish_edit(update, context, "Редактирование отменено.")
+    return await _finish_edit(update, context, "Редактирование отменено.", cancelled=True)
 
 
 async def edit_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE):
