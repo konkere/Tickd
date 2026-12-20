@@ -31,6 +31,8 @@ jobs:
       - name: Build and test on the native runner
         run: |
           docker build -t tickd:test .
+          docker run --rm --pull never --network none --read-only --tmpfs /tmp \
+            -v "$PWD/tests:/tests:ro" tickd:test python -B -m unittest discover -s /tests
           docker run --rm -i --pull never --network none --read-only --tmpfs /data \
             tickd:test python -B - "${{ matrix.arch }}" < tests/image_smoke.py
 
@@ -62,6 +64,9 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:$tag" -t "$IMAGE:latest" .
           for arch in amd64 arm64; do
+            docker run --rm --pull never --network none --read-only --tmpfs /tmp \
+              -v "$PWD/tests:/tests:ro" --platform "linux/$arch" "$IMAGE:$tag" \
+              python -B -m unittest discover -s /tests
             docker run --rm -i --pull never --network none --read-only --tmpfs /data \
               --platform "linux/$arch" "$IMAGE:$tag" python -B - "$arch" < tests/image_smoke.py
           done

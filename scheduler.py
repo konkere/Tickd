@@ -19,10 +19,14 @@ from keyboards import mention
 def _save_next_run(rem_id, when: dt.datetime | None):
     """Запоминает в БД расчётное время следующего срабатывания —
     по нему при старте определяем пропуски за время простоя."""
+    # Отсутствие времени в очереди не отменяет сохранённый срок.
+    # У разового напоминания очищаем его вместе с деактивацией.
+    if when is None:
+        return
     con = db()
     con.execute(
         "UPDATE reminders SET next_run_at=? WHERE id=?",
-        (when.isoformat() if when else None, rem_id),
+        (when.isoformat(), rem_id),
     )
     con.commit()
     con.close()
@@ -38,15 +42,29 @@ def job_next_time(job):
     nxt = getattr(job, "next_t", None)
     if nxt is not None:
         return nxt
-    # старые версии: достаём apscheduler.job.Job и его next_run_time
     aps = getattr(job, "job", None)
+    if getattr(aps, "pending", False):
+        # В post_init JobQueue ещё не запущена. Используем тот же триггер,
+        # которым APScheduler вычислит первый срок при старте.
+        return aps.trigger.get_next_fire_time(None, dt.datetime.now(dt.timezone.utc))
     return getattr(aps, "next_run_time", None)
 
 
 def jobs_next_time(jobs):
     """Ближайшее время следующего запуска из списка джобов (их может быть
     несколько: у monthly-напоминаний есть страховочный джоб)."""
-    times = [t for t in (job_next_time(j) for j in jobs) if t is not None]
+    times = []
+    for job in jobs:
+        if job.data.get("catchup"):
+            continue
+        when = job_next_time(job)
+        day = job.data.get("fallback_for_day")
+        # В длинном месяце страховочный запуск ничего не отправит.
+        # Не сохраняем его как основание для последующей досылки.
+        while day and when and when.day >= day:
+            when = job.job.trigger.get_next_fire_time(when, when)
+        if when is not None:
+            times.append(when)
     return min(times) if times else None
 
 
@@ -74,7 +92,7 @@ async def fire(context: ContextTypes.DEFAULT_TYPE):
     # Страховочный джоб для «каждое 29/30/31-е»: он стоит на последний день
     # месяца и нужен только когда самого числа в месяце нет (иначе уже
     # сработал/сработает основной джоб) — в остальных случаях молчим.
-    if context.job.data.get("last_day_fallback"):
+    if context.job.data.get("fallback_for_day"):
         tz = ZoneInfo(row["tz"] or DEFAULT_TZ)
         today = dt.datetime.now(tz=tz).date()
         days_in_month = calendar.monthrange(today.year, today.month)[1]
@@ -121,14 +139,11 @@ async def fire(context: ContextTypes.DEFAULT_TYPE):
     else:
         # периодические PTB перепланирует сам — фиксируем новое расчётное
         # время в БД (без учёта одноразового догоняющего джоба)
-        jobs = [
-            j for j in context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}")
-            if not j.data.get("catchup")
-        ]
+        jobs = context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}")
         _save_next_run(rem_id, jobs_next_time(jobs))
 
 
-def schedule_reminder(app: Application, row):
+def schedule_reminder(app: Application, row, *, save_next=True):
     jq = app.job_queue
     name = f"rem_{row['id']}"
     for j in jq.get_jobs_by_name(name):
@@ -168,7 +183,7 @@ def schedule_reminder(app: Application, row):
             if month_day >= 29:
                 jq.run_monthly(
                     fire, when=at, day=-1,
-                    data={"rem_id": row["id"], "last_day_fallback": True},
+                    data={"rem_id": row["id"], "fallback_for_day": month_day},
                     name=name,
                 )
         elif row["weekdays"]:
@@ -208,7 +223,8 @@ def schedule_reminder(app: Application, row):
     # своя лог-строка вместо болтовни apscheduler — в локальной TZ
     jobs = jq.get_jobs_by_name(name)
     nxt = jobs_next_time(jobs)
-    _save_next_run(row["id"], nxt)
+    if save_next:
+        _save_next_run(row["id"], nxt)
     log.info("Запланировано #%s (%s), ближайшее: %s",
              row["id"], row["kind"], fmt_local(nxt))
 
@@ -235,15 +251,21 @@ def restore_jobs(app: Application):
             when = dt.datetime.fromisoformat(saved)
             if when.tzinfo is None:
                 when = when.replace(tzinfo=tz)
-            if when < dt.datetime.now(tz=tz):
+            # В старой БД для 29–30-го мог сохраниться холостой запуск
+            # в конце длинного месяца. Фактический день не бывает позже
+            # заданного: в коротком месяце он сдвигается только назад.
+            day = row["month_day"]
+            unused_fallback = (row["kind"] == "repeat" and day in (29, 30)
+                               and when.astimezone(tz).day > day)
+            if not unused_fallback and when < dt.datetime.now(tz=tz):
                 missed_at = when
 
-        schedule_reminder(app, row)
-
-        if missed_at is None:
-            continue
-        age = dt.datetime.now(tz=tz) - missed_at
-        if CATCHUP_WINDOW_HOURS > 0 and age <= window:
+        catchup = (missed_at is not None and CATCHUP_WINDOW_HOURS > 0
+                   and dt.datetime.now(tz=tz) - missed_at <= window)
+        # До успешной отправки сохраняем пропущенный срок. Иначе рестарт
+        # между постановкой досылки и fire потеряет её.
+        schedule_reminder(app, row, save_next=not catchup)
+        if catchup:
             # пропуск свежий — досылаем с пометкой сразу после старта
             app.job_queue.run_once(
                 fire, when=dt.timedelta(seconds=5 + caught_up * 2),
@@ -252,7 +274,7 @@ def restore_jobs(app: Application):
             )
             caught_up += 1
             log.info("Догон #%s: пропущено %s", row["id"], fmt_local(missed_at))
-        elif row["kind"] == "once":
+        elif missed_at is not None and row["kind"] == "once":
             # разовое протухло за пределами окна — деактивируем, чтобы не
             # висело вечным «активным» без джоба
             con = db()
