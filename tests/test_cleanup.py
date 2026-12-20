@@ -5,10 +5,12 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from telegram import Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, JobQueue
 from telegram.request import HTTPXRequest
 
@@ -24,7 +26,7 @@ with patch.dict(os.environ, BOT_TOKEN="123:offline"), patch("dotenv.load_dotenv"
 BOT = {"id": 123, "is_bot": True, "first_name": "Tickd", "username": "tickd_bot"}
 
 
-class CleanupTests(unittest.IsolatedAsyncioTestCase):
+class TelegramCase(unittest.IsolatedAsyncioTestCase):
     group_type = "supergroup"
 
     async def asyncSetUp(self):
@@ -77,6 +79,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             result = self.messages[args["chat_id"], args["message_id"]]
             if method == "editMessageText":
                 result["text"] = args["text"]
+            result["reply_markup"] = args.get("reply_markup")
         elif method == "answerCallbackQuery":
             self.assertNotIn(args["callback_query_id"], self.answered)
             self.answered.add(args["callback_query_id"])
@@ -92,14 +95,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(method)
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
-    async def step(self, text, chat=1, user=1, **fields):
+    async def step(self, text, chat=1, user=1, *, button_message=None, **fields):
         """Префикс > обозначает нажатие кнопки на последнем ответе бота."""
         sender = {"id": user, "first_name": "Test", "is_bot": False}
         if text.startswith(">"):
             self.serial += 1
             payload = {"callback_query": {
                 "id": str(self.serial), "chat_instance": "test", "from": sender,
-                "message": self.messages[self.last(chat)], "data": text[1:],
+                "message": self.messages[button_message or self.last(chat)], "data": text[1:],
             }}
         else:
             msg = self.message(chat, sender, text)
@@ -169,6 +172,8 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({job.id for job in self.queue.jobs()}, jobs)
         return {question, reply}
 
+
+class CleanupTests(TelegramCase):
     async def test_group_replies_during_creation(self):
         cleanup.cleanup_set(-1, True)
         cases = [
@@ -499,3 +504,282 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("бездействия", self.messages[self.last()]["text"])
         await self.expire()
         self.assertFalse(self.deleted)
+
+
+class NetworkTests(TelegramCase):
+    @contextmanager
+    def failure(self, *methods, after=False):
+        """Обрыв до исполнения или потеря ответа после исполнения в Telegram."""
+        attempts = []
+
+        async def broken(request, url, **kwargs):
+            method = url.rsplit("/", 1)[-1]
+            if method in methods:
+                attempts.append(method)
+                if attempts.count(method) == 1:
+                    if after:
+                        await self.request(url, **kwargs)
+                        raise TimedOut()
+                    raise NetworkError("offline")
+            return await self.request(url, **kwargs)
+
+        with patch.object(HTTPXRequest, "do_request", broken):
+            yield
+        self.assertEqual(attempts, list(methods))
+
+    async def check_closed(self, chat=1, ordinary="обычная реплика", rem=1):
+        self.assertNotIn(chat, self.app.user_data[1])
+        self.assertFalse([j for j in self.queue.jobs()
+                          if not j.name.startswith(("del_", "rem_"))])
+        before = dict(drafts.draft_get(rem))
+        jobs = {j.id for j in self.queue.jobs() if j.name.startswith("rem_")}
+        msg = await self.step(ordinary, chat=chat)
+        self.assertEqual(dict(drafts.draft_get(rem)), before)
+        self.assertEqual({j.id for j in self.queue.jobs() if j.name.startswith("rem_")}, jobs)
+        await self.step("/remind", chat=chat)
+        self.assertIn("draft_id", self.app.user_data[1][chat])
+        await self.step("/cancel", chat=chat)
+        await self.expire()
+        self.assertIn(msg, self.messages)
+
+    async def test_network_text_confirmation(self):
+        cleanup.cleanup_set(-1, True)
+        self.insert(chat=-1)
+        await self.editor("text", chat=-1)
+        keep = await self.reply_to_member("В группе", 1)
+        with self.failure("sendMessage"):
+            entry = await self.step("Тест Б", chat=-1,
+                                    entities=[{"type": "bold", "offset": 0, "length": 6}])
+        self.assertEqual(drafts.draft_get(1)["text"], "<b>Тест Б</b>")
+        self.assertIn(entry, self.deleted)
+        await self.steps("/help", "/whoami", "/list", chat=-1)
+        await self.check_closed(-1)
+        self.assertTrue(keep.issubset(self.messages))
+
+    async def test_network_lost_reply_without_cleanup(self):
+        cleanup.cleanup_set(1, False)
+        self.insert()
+        await self.editor("text")
+        with self.failure("sendMessage", after=True):
+            await self.step("Saved")
+        await self.check_closed()
+        self.assertEqual(drafts.draft_get(1)["text"], "Saved")
+        self.assertEqual(sum("Текст обновлён" in m["text"] for m in self.messages.values()), 1)
+        self.assertFalse(self.deleted)
+
+    async def test_network_create(self):
+        cases = [
+            (">kind:once", ">date:1"),
+            (">kind:repeat", ">period:daily"),
+            (">kind:repeat", ">period:weekly", ">wd:1", ">wd:done"),
+            (">kind:repeat", ">period:ndays", "3", ">sd:1"),
+            (">kind:repeat", ">period:monthly", ">md:15"),
+            (">kind:repeat", ">period:yearly", "29.02"),
+        ]
+        for n, actions in enumerate(cases, 1):
+            with self.subTest(actions=actions):
+                await self.steps("/remind", *actions, ">time:12:00")
+                rem = self.app.user_data[1][1]["draft_id"]
+                with self.failure("sendMessage"):
+                    await self.step("Saved")
+                row = drafts.draft_get(rem)
+                self.assertEqual((row["text"], row["is_active"], row["is_draft"]), ("Saved", 1, 0))
+                self.assertIsNotNone(row["next_run_at"])
+                self.assertEqual(len(self.queue.get_jobs_by_name(f"rem_{rem}")), 1)
+                await self.check_closed(rem=rem)
+                self.assertEqual(len(self.queue.jobs()), n)
+
+    async def test_network_group_create_and_targets(self):
+        await self.steps("/remind", ">kind:repeat", ">period:daily", ">time:08:00",
+                         "Saved", ">tg:2", chat=-1)
+        with self.failure("sendMessage"):
+            await self.step(">tg:done", chat=-1)
+        job, = self.queue.get_jobs_by_name("rem_1")
+        self.assertEqual(drafts.draft_get(1)["target_ids"], "2")
+        await self.step(">tg:done", chat=-1)
+        await self.check_closed(-1)
+        await self.editor("target", chat=-1)
+        await self.step(">tg:all", chat=-1)
+        with self.failure("editMessageText"):
+            await self.step(">tg:done", chat=-1)
+        await self.step(">tg:done", chat=-1)
+        await self.check_closed(-1)
+        self.assertEqual(drafts.draft_get(1)["target"], "all")
+        self.assertEqual(self.queue.get_jobs_by_name("rem_1"), (job,))
+
+    async def check_schedule_edits(self, *, once):
+        if once:
+            self.insert(kind="once", run_at="2099-01-15T11:00:00+03:00")
+        else:
+            self.insert(interval_sec=3 * 86400, start_date="2099-01-15")
+        for field, value, manual, expected in (
+            ("time", "12:00", False, "2099-01-15T12:00"),
+            ("time", "08:05", True, "2099-01-15T08:05"),
+            ("shift", "1", False, "2099-01-16T08:05"),
+            ("shift", "7", True, "2099-01-23T08:05"),
+        ):
+            with self.subTest(field=field, manual=manual):
+                await self.editor(field)
+                if manual:
+                    await self.step(f">{field}:manual")
+                action = value if manual else f">{field}:{value}"
+                with self.failure("sendMessage" if manual else "editMessageText"):
+                    await self.step(action)
+                self.assertTrue(drafts.draft_get(1)["next_run_at"].startswith(expected))
+                self.assertEqual(len(self.queue.get_jobs_by_name("rem_1")), 1)
+                await self.check_closed(ordinary=value)
+
+    async def test_network_once_edits(self):
+        await self.check_schedule_edits(once=True)
+
+    async def test_network_interval_edits(self):
+        await self.check_schedule_edits(once=False)
+
+    async def test_network_delete(self):
+        self.insert()
+        self.insert()
+        await self.steps("/list", ">open:1", ">rm:1")
+        with self.failure("editMessageText"):
+            await self.step(">rmyes:1")
+        # Старая кнопка всё ещё видна. Повторно гасить запись нельзя.
+        await self.step(">rmyes:1")
+        self.assertNotIn("Удалено", self.messages[self.last()]["text"])
+        with self.failure("sendMessage", after=True):
+            await self.step("/del 2")
+        await self.step("/del 2")
+        self.assertIn("Не нашёл", self.messages[self.last()]["text"])
+        for rem in (1, 2):
+            self.assertFalse(drafts.draft_get(rem)["is_active"])
+            self.assertFalse(self.queue.get_jobs_by_name(f"rem_{rem}"))
+        await self.expire()
+        # Telegram принял ответ, но не вернул message_id для автоудаления.
+        self.assertEqual([m["text"] for m in self.messages.values()], ["Удалил #2."])
+
+    async def test_network_cancel_and_timeout(self):
+        self.insert()
+        for action in ("/cancel", ">cancel", None):
+            await self.step("/remind")
+            rem = self.app.user_data[1][1]["draft_id"]
+            with self.failure("sendMessage"):
+                if action:
+                    await self.step(action)
+                else:
+                    await self.timeout()
+            self.assertIsNone(drafts.draft_get(rem))
+            await self.check_closed()
+        for action in ("/cancel", ">cancel", ">ed:back:1"):
+            await self.steps("/list", ">open:1", ">edit:1")
+            with self.failure("sendMessage" if action == "/cancel" else "editMessageText"):
+                await self.step(action)
+            await self.check_closed()
+        self.assertEqual(drafts.draft_get(1)["text"], "old")
+
+    async def test_network_old_button_cannot_repeat_shift_in_new_dialog(self):
+        cleanup.cleanup_set(1, False)
+        self.insert(kind="once", run_at="2099-01-15T11:00:00+03:00")
+        await self.editor("shift")
+        old = self.last()
+        with self.failure("editMessageText"):
+            await self.step(">shift:1")
+        await self.editor("shift")
+        await self.step(">shift:1", button_message=old)
+        self.assertTrue(drafts.draft_get(1)["run_at"].startswith("2099-01-16"))
+        await self.step(">shift:7")
+        self.assertTrue(drafts.draft_get(1)["run_at"].startswith("2099-01-23"))
+
+    async def test_network_initial_prompts_and_conflict(self):
+        with self.failure("sendMessage"):
+            await self.step("/remind")
+        self.assertIsNone(drafts.draft_get(1))
+        self.insert()
+        await self.steps("/list", ">open:1")
+        with self.failure("editMessageText"):
+            await self.step(">edit:1")
+        self.timer(self.last())
+        await self.check_closed()
+        await self.editor("text")
+        with self.failure("sendMessage"):
+            await self.step("/remind")
+        await self.step("Saved")
+        self.assertEqual(drafts.draft_get(1)["text"], "Saved")
+
+    async def test_network_prompt_recovery_and_timeout(self):
+        self.insert()
+        await self.step("/remind")
+        with self.failure("editMessageText"):
+            await self.step(">kind:repeat")
+        await self.steps(">kind:repeat", ">period:weekly")
+        with self.failure("editMessageReplyMarkup"):
+            await self.step(">wd:1")
+        await self.steps(">wd:1", ">wd:done", ">time:12:00", "Saved")
+        self.assertEqual(drafts.draft_get(2)["weekdays"], "1")
+        await self.editor("time")
+        await self.step(">time:manual")
+        with self.failure("sendMessage"):
+            await self.step("25:10")
+        await self.timeout()
+        self.assertEqual(drafts.draft_get(1)["at_time"], "11:00")
+        await self.check_closed()
+
+    async def test_network_button_ack(self):
+        self.insert()
+        await self.editor("time")
+        with self.failure("answerCallbackQuery"):
+            await self.step(">time:12:00")
+        self.assertEqual(drafts.draft_get(1)["at_time"], "12:00")
+        await self.check_closed()
+        await self.step("/remind")
+        with self.failure("answerCallbackQuery"):
+            await self.step(">cancel")
+        await self.check_closed()
+        await self.steps("/list", ">open:1", ">rm:1")
+        with self.failure("answerCallbackQuery"):
+            await self.step(">rmyes:1")
+        self.assertFalse(drafts.draft_get(1)["is_active"])
+        self.assertFalse(self.queue.get_jobs_by_name("rem_1"))
+
+    async def test_network_delete_prompt_and_refusal(self):
+        self.insert()
+        await self.steps("/list", ">open:1")
+        with self.failure("editMessageReplyMarkup"):
+            await self.step(">rm:1")
+        await self.step(">rm:1")
+        with self.failure("editMessageText"):
+            await self.step(">rmno:1")
+        self.assertTrue(drafts.draft_get(1)["is_active"])
+        self.assertEqual(len(self.queue.get_jobs_by_name("rem_1")), 1)
+        await self.expire()
+        self.assertFalse(self.messages)
+
+    async def test_network_confirmation_and_cleanup_both_fail(self):
+        self.insert()
+        await self.editor("time")
+        with self.failure("editMessageText", "deleteMessage"):
+            await self.step(">time:12:00")
+        self.assertEqual(drafts.draft_get(1)["at_time"], "12:00")
+        await self.check_closed(ordinary="14:30")
+
+    async def test_network_unconfirmed_selection(self):
+        self.insert(chat=-1, target="ids", target_ids="1")
+        await self.editor("target", chat=-1)
+        with self.failure("editMessageReplyMarkup", after=True):
+            await self.step(">tg:all", chat=-1)
+        keyboard = self.messages[self.last(-1)]["reply_markup"]["inline_keyboard"]
+        self.assertIn("✅", keyboard[0][0]["text"])
+        await self.step(">tg:done", chat=-1)
+        self.assertEqual(drafts.draft_get(1)["target_ids"], "1")
+        self.assertEqual(self.app.user_data[1][-1]["edit_id"], 1)
+        await self.steps(">tg:2", ">tg:done", chat=-1)
+        self.assertEqual(drafts.draft_get(1)["target_ids"], "1,2")
+
+    async def test_network_failure_is_local_to_chat(self):
+        self.insert()
+        await self.editor("text")
+        await self.steps("/remind", ">kind:once", chat=-1)
+        with self.failure("sendMessage"):
+            await self.step("Saved")
+        self.assertNotIn(1, self.app.user_data[1])
+        await self.steps(">date:1", ">time:12:00", "Group", ">tg:all", ">tg:done", chat=-1)
+        self.assertEqual(drafts.draft_get(1)["text"], "Saved")
+        self.assertEqual(drafts.draft_get(2)["text"], "Group")
+        await self.check_closed()

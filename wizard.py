@@ -28,6 +28,7 @@ from drafts import (
 )
 from access import is_allowed
 from cleanup import (
+    answer_button, button_step, try_telegram, update_selection,
     dialog, dialog_reply, finish_dialog, schedule_delete, service_reply, text_step,
 )
 from formatting import plain_text, month_day_str, year_date_str
@@ -80,36 +81,41 @@ async def wiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if not is_allowed(user.id):
         if chat.type == "private":
-            await service_reply(update, context, f"Нет доступа. Твой ID: {user.id}")
+            await try_telegram("отказ в доступе", service_reply(
+                update, context, f"Нет доступа. Твой ID: {user.id}"
+            ))
         return ConversationHandler.END
 
-    if "edit_id" in dialog(update, context):
-        await service_reply(update, context, "Сначала заверши редактирование или отправь /cancel.")
+    if "edit_id" in context.user_data.get(chat.id, {}):
+        await try_telegram("занят редактор", service_reply(
+            update, context, "Сначала заверши редактирование или отправь /cancel."
+        ))
         return ConversationHandler.END
 
     remember_user(chat.id, user)
+    prompt = await try_telegram("начало создания", dialog_reply(
+        update, context, "Что создаём?", reply_markup=KB_KIND
+    ))
+    if prompt is None:
+        return ConversationHandler.END
     rem_id = draft_create(chat.id, user.id)
     dialog(update, context)["draft_id"] = rem_id
     log.info("/remind: визард открыт пользователем %s в чате %s", user.id, chat.id)
-    await dialog_reply(update, context, "Что создаём?", reply_markup=KB_KIND)
     return S_KIND
 
 
 async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.callback_query:
-        await update.callback_query.answer()
+        await answer_button(update.callback_query)
     rem_id = dialog(update, context).get("draft_id")
     if rem_id:
         draft_discard(rem_id)
-    await finish_dialog(update, context)
-    m = await context.bot.send_message(update.effective_chat.id, "Отменено.")
-    schedule_delete(context, m.chat_id, m.message_id)
-    return ConversationHandler.END
+    return await _close_wizard(update, context, "Отменено.")
 
 
 async def on_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     kind = q.data.split(":")[1]
     rem_id = dialog(update, context)["draft_id"]
     draft_set(rem_id, kind=kind)
@@ -125,7 +131,7 @@ async def on_kind(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- ветка ONCE -------------------------------------------------------
 async def on_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     val = q.data.split(":")[1]
 
     if val == "manual":
@@ -152,7 +158,7 @@ async def on_date_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     val = q.data.split(":", 1)[1]
     if val == "manual":
         await q.edit_message_text("Введи время сообщением в формате ЧЧ:ММ (например 08:30)")
@@ -205,7 +211,7 @@ async def _apply_time(update, context, hhmm, via_callback):
 # --- ветка REPEAT -----------------------------------------------------
 async def on_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     period = q.data.split(":")[1]
     rem_id = dialog(update, context)["draft_id"]
 
@@ -233,12 +239,12 @@ async def on_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_weekdays(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     val = q.data.split(":")[1]
-    selected = dialog(update, context).setdefault("weekdays", set())
+    selected = dialog(update, context)["weekdays"].copy()
 
     if val == "done" and not selected:
-        await q.answer("Выбери хотя бы один день", show_alert=True)
+        await answer_button(q, "Выбери хотя бы один день", show_alert=True)
         return S_WEEKDAYS
-    await q.answer()
+    await answer_button(q)
     if val == "done":
         rem_id = dialog(update, context)["draft_id"]
         csv = ",".join(str(d) for d in sorted(selected))
@@ -251,7 +257,7 @@ async def on_weekdays(update: Update, context: ContextTypes.DEFAULT_TYPE):
         selected.remove(i)
     else:
         selected.add(i)
-    await q.edit_message_reply_markup(reply_markup=kb_weekdays(selected))
+    await update_selection(update, context, "weekdays", selected, kb_weekdays(selected))
     return S_WEEKDAYS
 
 
@@ -276,7 +282,7 @@ def _apply_month_day(rem_id, md: int):
 
 async def on_monthday(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     val = q.data.split(":")[1]
     if val == "manual":
         await q.edit_message_text(
@@ -345,7 +351,7 @@ async def on_yeardate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_startdate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await answer_button(q)
     val = q.data.split(":")[1]
     if val == "manual":
         await q.edit_message_text(
@@ -372,16 +378,17 @@ async def on_startdate_manual(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rem_id = dialog(update, context)["draft_id"]
     # text_html сохраняет разметку (болд/курсив/ссылки) — отправляем потом как HTML
-    draft_set(rem_id, text=(update.message.text_html or "").strip())
+    text = (update.message.text_html or "").strip()
     # в личке адресат всегда сам пользователь — без шага выбора
     if update.effective_chat.type == "private":
-        draft_set(rem_id, target="ids", target_ids=str(update.effective_user.id))
+        draft_set(rem_id, text=text, target="ids", target_ids=str(update.effective_user.id))
         return await _finish(update, context)
-    dialog(update, context)["targets"] = set()
     await dialog_reply(
         update, context, "Кому напоминать? Можно выбрать несколько.",
         reply_markup=kb_target(update.effective_chat.id, set(), update.effective_user.id),
     )
+    draft_set(rem_id, text=text)
+    dialog(update, context)["targets"] = set()
     return S_TARGET
 
 
@@ -389,18 +396,18 @@ async def on_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     val = q.data.split(":")[1]
     rem_id = dialog(update, context)["draft_id"]
-    selected = dialog(update, context).setdefault("targets", set())
+    selected = dialog(update, context)["targets"].copy()
     creator_id = update.effective_user.id
 
     if val == "done":
         if not selected:
-            await q.answer("Выбери хотя бы одного", show_alert=True)
+            await answer_button(q, "Выбери хотя бы одного", show_alert=True)
             return S_TARGET
-        await q.answer()
+        await answer_button(q)
         finalize_targets(rem_id, selected, creator_id)
         return await _finish(update, context)
 
-    await q.answer()
+    await answer_button(q)
     if val == "all":
         # «всех» — эксклюзивно
         selected.clear()
@@ -413,9 +420,8 @@ async def on_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             selected.add(uid)
 
-    await q.edit_message_reply_markup(
-        reply_markup=kb_target(update.effective_chat.id, selected, creator_id)
-    )
+    markup = kb_target(update.effective_chat.id, selected, creator_id)
+    await update_selection(update, context, "targets", selected, markup)
     return S_TARGET
 
 
@@ -452,10 +458,16 @@ async def _finish(update, context):
             sched = f"ежедневно в {row['at_time']}"
         summary = f"🔁 Периодическое #{rem_id}\n{sched}\n{preview}"
 
-    text = "✅ Готово!\n\n" + summary
+    return await _close_wizard(update, context, "✅ Готово!\n\n" + summary)
+
+
+async def _close_wizard(update, context, text):
     await finish_dialog(update, context)
-    m = await context.bot.send_message(row["chat_id"], text)
-    schedule_delete(context, m.chat_id, m.message_id)
+    m = await try_telegram("итог создания", context.bot.send_message(
+        update.effective_chat.id, text
+    ))
+    if m is not None:
+        schedule_delete(context, m.chat_id, m.message_id)
     return ConversationHandler.END
 
 
@@ -464,40 +476,37 @@ async def wiz_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if rem_id:
         draft_discard(rem_id)
         log.info("Визард #%s заброшен (таймаут), черновик удалён", rem_id)
-    await finish_dialog(update, context)
-    m = await context.bot.send_message(
-        update.effective_chat.id, "⌛ Создание напоминания отменено из-за бездействия."
+    return await _close_wizard(
+        update, context, "⌛ Создание напоминания отменено из-за бездействия."
     )
-    schedule_delete(context, m.chat_id, m.message_id)
-    return ConversationHandler.END
 
 
 def build_wizard() -> ConversationHandler:
     return ConversationHandler(
         entry_points=[CommandHandler("remind", wiz_start)],
         states={
-            S_KIND: [CallbackQueryHandler(on_kind, pattern=r"^kind:")],
-            S_DATE: [CallbackQueryHandler(on_date, pattern=r"^date:")],
+            S_KIND: [button_step(on_kind, r"^kind:")],
+            S_DATE: [button_step(on_date, r"^date:")],
             S_DATE_MANUAL: [text_step(on_date_manual)],
-            S_TIME: [CallbackQueryHandler(on_time, pattern=r"^time:")],
+            S_TIME: [button_step(on_time, r"^time:")],
             S_TIME_MANUAL: [text_step(on_time_manual)],
-            S_PERIOD: [CallbackQueryHandler(on_period, pattern=r"^period:")],
-            S_WEEKDAYS: [CallbackQueryHandler(on_weekdays, pattern=r"^wd:")],
+            S_PERIOD: [button_step(on_period, r"^period:")],
+            S_WEEKDAYS: [button_step(on_weekdays, r"^wd:")],
             S_NDAYS: [text_step(on_ndays)],
-            S_MONTHDAY: [CallbackQueryHandler(on_monthday, pattern=r"^md:")],
+            S_MONTHDAY: [button_step(on_monthday, r"^md:")],
             S_MONTHDAY_MANUAL: [text_step(on_monthday_manual)],
             S_YEARDATE: [text_step(on_yeardate)],
-            S_STARTDATE: [CallbackQueryHandler(on_startdate, pattern=r"^sd:")],
+            S_STARTDATE: [button_step(on_startdate, r"^sd:")],
             S_STARTDATE_MANUAL: [text_step(on_startdate_manual)],
             S_TEXT: [text_step(on_text)],
-            S_TARGET: [CallbackQueryHandler(on_target, pattern=r"^tg:")],
+            S_TARGET: [button_step(on_target, r"^tg:")],
             ConversationHandler.TIMEOUT: [
                 MessageHandler(filters.ALL, wiz_timeout),
                 CallbackQueryHandler(wiz_timeout),
             ],
         },
         fallbacks=[
-            CallbackQueryHandler(wiz_cancel, pattern=r"^cancel$"),
+            button_step(wiz_cancel, r"^cancel$"),
             CommandHandler("cancel", wiz_cancel),
         ],
         conversation_timeout=WIZARD_TIMEOUT,

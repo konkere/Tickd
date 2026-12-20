@@ -143,6 +143,25 @@ async def fire(context: ContextTypes.DEFAULT_TYPE):
         _save_next_run(rem_id, jobs_next_time(jobs))
 
 
+def deactivate_reminder(app: Application, chat_id, rem_id) -> bool:
+    """Повтор команды или нажатия старой кнопки не удаляет запись дважды."""
+    con = db()
+    try:
+        changed = con.execute(
+            "UPDATE reminders SET is_active=0 "
+            "WHERE id=? AND chat_id=? AND is_active=1 AND is_draft=0",
+            (rem_id, chat_id),
+        ).rowcount
+        con.commit()
+    finally:
+        con.close()
+    if not changed:
+        return False
+    for job in app.job_queue.get_jobs_by_name(f"rem_{rem_id}"):
+        job.schedule_removal()
+    return True
+
+
 def schedule_reminder(app: Application, row, *, save_next=True):
     jq = app.job_queue
     name = f"rem_{row['id']}"

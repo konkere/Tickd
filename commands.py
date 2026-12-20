@@ -11,7 +11,10 @@ from telegram.ext import ContextTypes
 from config import ADMIN_IDS, CLEANUP_DELAY_SYSTEM
 from db import db, remember_user
 from access import is_admin, restricted, admin_only
-from cleanup import cleanup_enabled, cleanup_set, schedule_delete, service_edit, service_reply
+from cleanup import (
+    cleanup_enabled, cleanup_set, schedule_delete, service_edit, service_reply, telegram_step,
+)
+from scheduler import deactivate_reminder
 from formatting import format_line
 from keyboards import kb_list, PAGE_SIZE
 
@@ -113,6 +116,7 @@ async def list_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
 
 
+@telegram_step
 @restricted
 async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -124,20 +128,9 @@ async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await service_reply(update, context, "id — число")
         return
-    con = db()
-    row = con.execute(
-        "SELECT * FROM reminders WHERE id=? AND chat_id=? AND is_active=1 AND is_draft=0",
-        (rem_id, chat.id),
-    ).fetchone()
-    if row is None:
-        con.close()
+    if not deactivate_reminder(context.application, chat.id, rem_id):
         await service_reply(update, context, "Не нашёл такое.")
         return
-    con.execute("UPDATE reminders SET is_active=0 WHERE id=?", (rem_id,))
-    con.commit()
-    con.close()
-    for j in context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}"):
-        j.schedule_removal()
     await service_reply(update, context, f"Удалил #{rem_id}.")
 
 
