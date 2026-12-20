@@ -135,6 +135,30 @@ python bot.py
 
 ## Docker
 
+### Сборка и публикация в GHCR
+
+[GitHub Actions](.github/workflows/image.yml) проверяет pull request в `main` на отдельных машинах AMD64 и ARM64 без публикации. При push в `main` репозитория `konkere/Tickd` workflow собирает один индекс для `linux/amd64` и `linux/arm64`, запускает проверку обоих вариантов и только после её успеха входит в GHCR с помощью `GITHUB_TOKEN`.
+
+- `ghcr.io/konkere/tickd:sha-<7 символов SHA>` указывает на сборку конкретного коммита.
+- `ghcr.io/konkere/tickd:latest` обновляется, если этот коммит по-прежнему на вершине `main`. Повторный запуск для старого коммита не откатит `latest`.
+
+Workflow сверяет опубликованные индексы и записывает digest в сводку запуска. Чтобы вернуться к конкретному образу, сохраняйте ссылку вида `ghcr.io/konkere/tickd@sha256:…`. При пересборке того же коммита могут измениться базовый образ и транзитивные зависимости.
+
+После первой публикации владелец пакета должен проверить [видимость в GHCR](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) и установить `Public` для скачивания без авторизации. Публикация не обновляет запущенные контейнеры. Compose ниже по-прежнему собирает образ из исходников.
+
+### Локальная проверка образа
+
+Из корня проекта на Linux AMD64 или ARM64 с Docker выполните
+
+```bash
+docker build -t tickd:test .
+arch=$(docker image inspect --format '{{.Architecture}}' tickd:test)
+docker run --rm -i --pull never --network none --read-only --tmpfs /data \
+  tickd:test python -B - "$arch" < tests/image_smoke.py
+```
+
+Проверка создаёт приложение и очередь заданий, инициализирует временную БД SQLite и вызывает восстановление пустой очереди. Тест перехватывает вызов `run_polling` до подключения к Telegram. Рабочие `.env`, токен и каталог данных не нужны.
+
 ### docker compose (рекомендуется)
 
 ```bash

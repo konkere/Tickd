@@ -27,6 +27,8 @@ htmlcov/
 
 # VCS / прочее
 .git/
+.github/
+tests/
 .gitignore
 .dockerignore
 *.md
