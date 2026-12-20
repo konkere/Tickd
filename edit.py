@@ -15,6 +15,10 @@ from config import (
     DEFAULT_TZ, log, WIZARD_TIMEOUT,
     E_MENU, E_TIME, E_TIME_MANUAL, E_TEXT, E_TARGET, E_SHIFT, E_SHIFT_MANUAL,
 )
+from cleanup import (
+    begin_edit, dialog, dialog_reply, finish_dialog, schedule_delete,
+    service_edit, service_reply, text_step,
+)
 from db import db
 from drafts import draft_get, draft_set, finalize_targets
 from access import is_admin
@@ -51,6 +55,7 @@ async def rm_ask(update: Update, context: ContextTypes.DEFAULT_TYPE):
         btn("✅ Да, удалить", f"rmyes:{rem_id}"),
         btn("↩️ Нет", f"rmno:{rem_id}"),
     ]]))
+    schedule_delete(context, q.message.chat_id, q.message.message_id)
 
 
 async def rm_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -68,7 +73,8 @@ async def rm_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for j in context.application.job_queue.get_jobs_by_name(f"rem_{rem_id}"):
         j.schedule_removal()
     log.info("Удалено #%s пользователем %s", rem_id, update.effective_user.id)
-    await q.edit_message_text(
+    await service_edit(
+        update, context,
         f"🗑 Удалено #{rem_id}.",
         reply_markup=kb([[btn("↩️ К списку", "list:back")]]),
     )
@@ -80,8 +86,8 @@ async def rm_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     row = draft_get(rem_id)
     if row:
-        await q.edit_message_text(
-            format_reminder(row, context.application), reply_markup=kb_item(rem_id)
+        await service_edit(
+            update, context, format_reminder(row, context.application), reply_markup=kb_item(rem_id)
         )
 
 
@@ -94,7 +100,8 @@ async def open_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Напоминание не найдено", show_alert=True)
         return
     await q.answer()
-    await q.edit_message_text(
+    await service_edit(
+        update, context,
         format_reminder(row, context.application), reply_markup=kb_item(rem_id)
     )
 
@@ -102,6 +109,23 @@ async def open_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ======================================================================
 # РЕДАКТИРОВАНИЕ из /list (мини-визард)
 # ======================================================================
+async def _finish_edit(update, context, text, markup=None):
+    if update.callback_query:
+        await service_edit(update, context, text, reply_markup=markup)
+        await finish_dialog(update, context, keep=update.callback_query.message.message_id)
+    else:
+        await service_reply(update, context, text, reply_markup=markup)
+        await finish_dialog(update, context)
+    return ConversationHandler.END
+
+
+async def _retry(update, context, text):
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text)
+    else:
+        await dialog_reply(update, context, text)
+
+
 async def edit_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     rem_id = int(q.data.split(":")[1])
@@ -109,13 +133,17 @@ async def edit_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _owns(row, update.effective_user):
         await q.answer("Это не твоё напоминание", show_alert=True)
         return ConversationHandler.END
+    if "draft_id" in dialog(update, context):
+        await q.answer("Сначала заверши создание или отправь /cancel.", show_alert=True)
+        return ConversationHandler.END
     await q.answer()
-    context.user_data["edit_id"] = rem_id
     with_target = update.effective_chat.type != "private"
     await q.edit_message_text(
         "Что меняем?\n\n" + format_reminder(row, context.application),
         reply_markup=kb_edit_menu(rem_id, with_target, with_shift=_shiftable(row)),
     )
+    dialog(update, context)["edit_id"] = rem_id
+    begin_edit(update, context)
     return E_MENU
 
 
@@ -127,11 +155,9 @@ async def edit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if what == "back":
         row = draft_get(rem_id)
-        context.user_data.clear()
-        await q.edit_message_text(
-            format_reminder(row, context.application), reply_markup=kb_item(rem_id)
+        return await _finish_edit(
+            update, context, format_reminder(row, context.application), kb_item(rem_id)
         )
-        return ConversationHandler.END
 
     if what == "time":
         await q.edit_message_text("Новое время:", reply_markup=KB_TIME)
@@ -159,7 +185,7 @@ async def edit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             # старое 'self' — это создатель как обычный адресат
             cur.add(row["creator_id"])
-        context.user_data["etargets"] = cur
+        dialog(update, context)["etargets"] = cur
         await q.edit_message_text(
             "Кому напоминать? Можно выбрать несколько.",
             reply_markup=kb_target(update.effective_chat.id, cur, row["creator_id"]),
@@ -174,8 +200,8 @@ async def edit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def edit_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     val = q.data.split(":")[1]
-    rem_id = context.user_data["edit_id"]
-    selected = context.user_data.setdefault("etargets", set())
+    rem_id = dialog(update, context)["edit_id"]
+    selected = dialog(update, context).setdefault("etargets", set())
     row = draft_get(rem_id)
     creator_id = row["creator_id"]
 
@@ -187,12 +213,11 @@ async def edit_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         finalize_targets(rem_id, selected, creator_id)
         row = draft_get(rem_id)
         log.info("Изменён адресат #%s", rem_id)
-        context.user_data.clear()
-        await q.edit_message_text(
+        return await _finish_edit(
+            update, context,
             "✅ Адресаты обновлены.\n\n" + format_reminder(row, context.application),
-            reply_markup=kb_item(rem_id),
+            kb_item(rem_id),
         )
-        return ConversationHandler.END
 
     await q.answer()
     if val == "all":
@@ -219,7 +244,7 @@ async def edit_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if val == "manual":
         await q.edit_message_text("Введи время в формате ЧЧ:ММ:")
         return E_TIME_MANUAL
-    return await _edit_apply_time(update, context, val, via_callback=True)
+    return await _edit_apply_time(update, context, val)
 
 
 async def edit_time_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -228,22 +253,16 @@ async def edit_time_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
         hh, mm = (int(p) for p in txt.replace(".", ":").split(":"))
         assert 0 <= hh < 24 and 0 <= mm < 60
     except Exception:
-        await update.message.reply_text("Формат ЧЧ:ММ. Попробуй ещё:")
+        await dialog_reply(update, context, "Формат ЧЧ:ММ. Попробуй ещё:")
         return E_TIME_MANUAL
-    return await _edit_apply_time(update, context, f"{hh:02d}:{mm:02d}", via_callback=False)
+    return await _edit_apply_time(update, context, f"{hh:02d}:{mm:02d}")
 
 
-async def _edit_apply_time(update, context, hhmm, via_callback):
-    rem_id = context.user_data["edit_id"]
+async def _edit_apply_time(update, context, hhmm):
+    rem_id = dialog(update, context)["edit_id"]
     row = draft_get(rem_id)
     hh, mm = (int(p) for p in hhmm.split(":"))
     tz = ZoneInfo(row["tz"] or DEFAULT_TZ)
-
-    async def reply(text, markup=None):
-        if via_callback:
-            await update.callback_query.edit_message_text(text, reply_markup=markup)
-        else:
-            await update.message.reply_text(text, reply_markup=markup)
 
     if row["kind"] == "once":
         old = dt.datetime.fromisoformat(row["run_at"])
@@ -251,7 +270,7 @@ async def _edit_apply_time(update, context, hhmm, via_callback):
         if new.tzinfo is None:
             new = new.replace(tzinfo=tz)
         if new <= dt.datetime.now(tz=tz):
-            await reply("Это время уже прошло. Введи другое (ЧЧ:ММ):")
+            await _retry(update, context, "Это время уже прошло. Введи другое (ЧЧ:ММ):")
             return E_TIME_MANUAL
         draft_set(rem_id, run_at=new.isoformat())
     else:
@@ -260,12 +279,11 @@ async def _edit_apply_time(update, context, hhmm, via_callback):
     row = draft_get(rem_id)
     schedule_reminder(context.application, row)
     log.info("Изменено время #%s -> %s", rem_id, hhmm)
-    context.user_data.clear()
-    await reply(
+    return await _finish_edit(
+        update, context,
         "✅ Время обновлено.\n\n" + format_reminder(row, context.application),
         kb_item(rem_id),
     )
-    return ConversationHandler.END
 
 
 async def edit_shift(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -278,7 +296,7 @@ async def edit_shift(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "например 7 (вперёд) или -3 (назад)"
         )
         return E_SHIFT_MANUAL
-    return await _edit_apply_shift(update, context, int(val), via_callback=True)
+    return await _edit_apply_shift(update, context, int(val))
 
 
 async def edit_shift_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -287,24 +305,18 @@ async def edit_shift_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
         days = int(txt)
         assert days != 0 and abs(days) <= 3650
     except Exception:
-        await update.message.reply_text(
-            "Нужно целое число дней (не 0), например 7 или -3. Попробуй ещё:"
+        await dialog_reply(
+            update, context, "Нужно целое число дней (не 0), например 7 или -3. Попробуй ещё:"
         )
         return E_SHIFT_MANUAL
-    return await _edit_apply_shift(update, context, days, via_callback=False)
+    return await _edit_apply_shift(update, context, days)
 
 
-async def _edit_apply_shift(update, context, days, via_callback):
-    rem_id = context.user_data["edit_id"]
+async def _edit_apply_shift(update, context, days):
+    rem_id = dialog(update, context)["edit_id"]
     row = draft_get(rem_id)
     tz = ZoneInfo(row["tz"] or DEFAULT_TZ)
     delta = dt.timedelta(days=days)
-
-    async def reply(text, markup=None):
-        if via_callback:
-            await update.callback_query.edit_message_text(text, reply_markup=markup)
-        else:
-            await update.message.reply_text(text, reply_markup=markup)
 
     if row["kind"] == "once":
         new = dt.datetime.fromisoformat(row["run_at"])
@@ -312,8 +324,8 @@ async def _edit_apply_shift(update, context, days, via_callback):
             new = new.replace(tzinfo=tz)
         new += delta
         if new <= dt.datetime.now(tz=tz):
-            await reply(
-                "Так напоминание окажется в прошлом. Введи другой сдвиг "
+            await _retry(
+                update, context, "Так напоминание окажется в прошлом. Введи другой сдвиг "
                 "(число дней, например 7 или -1):"
             )
             return E_SHIFT_MANUAL
@@ -335,55 +347,41 @@ async def _edit_apply_shift(update, context, days, via_callback):
     schedule_reminder(context.application, row)
     sign = f"+{days}" if days > 0 else str(days)
     log.info("Сдвиг #%s на %s дн.", rem_id, sign)
-    context.user_data.clear()
-    await reply(
+    return await _finish_edit(
+        update, context,
         f"✅ Сдвинуто на {sign} дн.\n\n" + format_reminder(row, context.application),
         kb_item(rem_id),
     )
-    return ConversationHandler.END
 
 
 async def edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    rem_id = context.user_data["edit_id"]
+    rem_id = dialog(update, context)["edit_id"]
     draft_set(rem_id, text=(update.message.text_html or "").strip())
     row = draft_get(rem_id)
     log.info("Изменён текст #%s", rem_id)
     # текст не влияет на расписание — пере-планировать не нужно
-    context.user_data.clear()
-    await update.message.reply_text(
+    return await _finish_edit(
+        update, context,
         "✅ Текст обновлён.\n\n" + format_reminder(row, context.application),
-        reply_markup=kb_item(rem_id),
+        kb_item(rem_id),
     )
-    return ConversationHandler.END
 
 
 async def edit_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    if update.message:
-        await update.message.reply_text("Редактирование отменено.")
-    return ConversationHandler.END
-
-
-async def edit_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    rem_id = context.user_data.get("edit_id")
-    context.user_data.clear()
-    row = draft_get(rem_id) if rem_id else None
-    if row:
-        await q.edit_message_text(
-            format_reminder(row, context.application), reply_markup=kb_item(rem_id)
-        )
-    else:
-        await q.edit_message_text("Редактирование отменено.")
-    return ConversationHandler.END
+    if update.callback_query:
+        await update.callback_query.answer()
+        rem_id = dialog(update, context)["edit_id"]
+        row = draft_get(rem_id)
+        if row:
+            return await _finish_edit(
+                update, context, format_reminder(row, context.application), kb_item(rem_id)
+            )
+    return await _finish_edit(update, context, "Редактирование отменено.")
 
 
 async def edit_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Истёк таймаут бездействия в редактировании — просто закрываем диалог.
-    Черновика тут нет (редактируется готовое напоминание), чистить нечего."""
-    rem_id = context.user_data.get("edit_id")
-    context.user_data.clear()
+    rem_id = dialog(update, context).get("edit_id")
+    await finish_dialog(update, context)
     if rem_id:
         log.info("Редактирование #%s закрыто по таймауту", rem_id)
     return ConversationHandler.END
@@ -395,11 +393,11 @@ def build_edit_handler() -> ConversationHandler:
         states={
             E_MENU: [CallbackQueryHandler(edit_menu, pattern=r"^ed:(time|text|target|shift|back):")],
             E_TIME: [CallbackQueryHandler(edit_time, pattern=r"^time:")],
-            E_TIME_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_time_manual)],
-            E_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_text)],
+            E_TIME_MANUAL: [text_step(edit_time_manual)],
+            E_TEXT: [text_step(edit_text)],
             E_TARGET: [CallbackQueryHandler(edit_target, pattern=r"^tg:")],
             E_SHIFT: [CallbackQueryHandler(edit_shift, pattern=r"^shift:")],
-            E_SHIFT_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, edit_shift_manual)],
+            E_SHIFT_MANUAL: [text_step(edit_shift_manual)],
             ConversationHandler.TIMEOUT: [
                 MessageHandler(filters.ALL, edit_timeout),
                 CallbackQueryHandler(edit_timeout),
@@ -407,10 +405,10 @@ def build_edit_handler() -> ConversationHandler:
         },
         fallbacks=[
             CommandHandler("cancel", edit_cancel),
-            CallbackQueryHandler(edit_cancel_cb, pattern=r"^cancel$"),
+            CallbackQueryHandler(edit_cancel, pattern=r"^cancel$"),
         ],
         conversation_timeout=WIZARD_TIMEOUT,
-        per_chat=False,
+        per_chat=True,
         per_user=True,
         per_message=False,
     )

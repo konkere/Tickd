@@ -56,17 +56,15 @@ def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", start))
+    commands = {
+        "start": start, "help": start, "list": list_reminders,
+        "del": delete, "whoami": whoami, "allow": allow_add,
+        "disallow": allow_del, "allowlist": allow_list, "cleanup": cleanup_cmd,
+    }
+    for name, handler in commands.items():
+        app.add_handler(CommandHandler(name, handler))
     app.add_handler(build_wizard())
     app.add_handler(build_edit_handler())
-    app.add_handler(CommandHandler("list", list_reminders))
-    app.add_handler(CommandHandler("del", delete))
-    app.add_handler(CommandHandler("whoami", whoami))
-    app.add_handler(CommandHandler("allow", allow_add))
-    app.add_handler(CommandHandler("disallow", allow_del))
-    app.add_handler(CommandHandler("allowlist", allow_list))
-    app.add_handler(CommandHandler("cleanup", cleanup_cmd))
     # инлайн-удаление из /list
     app.add_handler(CallbackQueryHandler(rm_ask, pattern=r"^rm:\d+$"))
     app.add_handler(CallbackQueryHandler(rm_yes, pattern=r"^rmyes:\d+$"))
@@ -79,7 +77,8 @@ def main():
     # авточистка: системные сообщения — быстро, команды пользователя — через 5 мин.
     # group=1, чтобы не перехватывать обработку у команд/визарда (они в group=0).
     app.add_handler(MessageHandler(filters.StatusUpdate.ALL, on_system_message), group=1)
-    app.add_handler(MessageHandler(filters.COMMAND, on_user_command), group=1)
+    # Не удаляем команды, адресованные другим ботам в группе.
+    app.add_handler(CommandHandler([*commands, "remind", "cancel"], on_user_command), group=1)
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, track))
     app.add_error_handler(on_error)
 

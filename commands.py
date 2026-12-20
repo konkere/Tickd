@@ -8,14 +8,12 @@ import datetime as dt
 from telegram import Update
 from telegram.ext import ContextTypes
 
-from config import (
-    ADMIN_IDS, CLEANUP_DELAY_SYSTEM, CLEANUP_DELAY_SERVICE, log,
-)
+from config import ADMIN_IDS, CLEANUP_DELAY_SYSTEM
 from db import db, remember_user
 from access import is_admin, restricted, admin_only
-from cleanup import cleanup_enabled, cleanup_set, schedule_delete, service_reply
-from formatting import format_reminder, format_line
-from keyboards import kb_item, kb_list, PAGE_SIZE
+from cleanup import cleanup_enabled, cleanup_set, schedule_delete, service_edit, service_reply
+from formatting import format_line
+from keyboards import kb_list, PAGE_SIZE
 
 
 # ----------------------------------------------------------------------
@@ -84,8 +82,7 @@ async def list_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # ОДНО сообщение с пагинацией — не упираемся ни в лимит сообщений,
     # ни в лимит длины: на странице максимум PAGE_SIZE пунктов.
-    m = await update.message.reply_text(text, reply_markup=markup)
-    schedule_delete(context, m.chat_id, m.message_id, CLEANUP_DELAY_SERVICE)
+    await service_reply(update, context, text, reply_markup=markup)
 
 
 async def list_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -94,9 +91,9 @@ async def list_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     text, markup = build_list(update.effective_chat.id, context.application, page=1)
     if text is None:
-        await q.edit_message_text("Активных напоминаний нет.")
+        await service_edit(update, context, "Активных напоминаний нет.")
         return
-    await q.edit_message_text(text, reply_markup=markup)
+    await service_edit(update, context, text, reply_markup=markup)
 
 
 async def list_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -106,9 +103,9 @@ async def list_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     page = int(q.data.split(":")[1])
     text, markup = build_list(update.effective_chat.id, context.application, page=page)
     if text is None:
-        await q.edit_message_text("Активных напоминаний нет.")
+        await service_edit(update, context, "Активных напоминаний нет.")
         return
-    await q.edit_message_text(text, reply_markup=markup)
+    await service_edit(update, context, text, reply_markup=markup)
 
 
 async def list_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -242,9 +239,10 @@ async def cleanup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cleanup_set(chat_id, True)
         await service_reply(
             update, context,
-            "🧹 Авточистка включена. Системные сообщения и служебная переписка "
-            "будут удаляться (системные ~30 сек, ответы бота ~5 мин). "
-            "Напоминания и сообщения людей не трогаю.\n\n"
+            "🧹 Авточистка включена. Удаляю вопросы и ответы мастера после "
+            "завершения диалога, команды и служебные ответы через 5 минут, "
+            "системные события через 30 секунд. "
+            "Сработавшие напоминания и обычную переписку сохраняю.\n\n"
             "Важно: дай боту право «Удаление сообщений» в настройках группы."
         )
     elif arg in ("off", "выкл", "0"):
@@ -273,7 +271,7 @@ async def on_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if msg is None:
         return
-    schedule_delete(context, msg.chat_id, msg.message_id, CLEANUP_DELAY_SERVICE)
+    schedule_delete(context, msg.chat_id, msg.message_id)
 
 
 async def track(update: Update, context: ContextTypes.DEFAULT_TYPE):

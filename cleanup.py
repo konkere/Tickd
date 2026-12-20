@@ -4,7 +4,8 @@
 Зависит от config и db.
 """
 
-from telegram.ext import ContextTypes
+from telegram.error import TelegramError
+from telegram.ext import MessageHandler, filters
 
 from config import CLEANUP_DEFAULT, CLEANUP_DELAY_SERVICE, log
 from db import db
@@ -33,51 +34,87 @@ def cleanup_set(chat_id, value: bool):
     con.close()
 
 
-async def _del_job(context: ContextTypes.DEFAULT_TYPE):
-    """Отложенное удаление одного сообщения (по таймеру JobQueue)."""
-    chat_id, message_id = context.job.data
+async def _delete(bot, chat_id, message_id):
     try:
-        await context.bot.delete_message(chat_id, message_id)
-    except Exception as e:
-        # сообщение могло быть уже удалено вручную, устарело (>48ч) или нет прав
-        log.debug("Не удалил %s/%s: %s", chat_id, message_id, e)
+        await bot.delete_message(chat_id, message_id)
+    except TelegramError as exc:
+        # Уже удалено, истёк срок или в группе не дали достаточно прав.
+        log.debug("Не удалил %s/%s: %s", chat_id, message_id, type(exc).__name__)
 
 
-def schedule_delete(context, chat_id, message_id, delay):
-    """Ставит удаление сообщения через delay секунд, если чистка включена."""
-    if message_id is None or not cleanup_enabled(chat_id):
+async def _del_job(context):
+    chat_id, message_id = context.job.data
+    if cleanup_enabled(chat_id):
+        await _delete(context.bot, chat_id, message_id)
+
+
+def _cancel_timer(context, chat_id, message_id):
+    name = f"del_{chat_id}_{message_id}"
+    for job in context.job_queue.get_jobs_by_name(name):
+        job.schedule_removal()
+    return name
+
+
+def schedule_delete(context, chat_id, message_id, delay=CLEANUP_DELAY_SERVICE):
+    """Отсчитываем срок от последнего изменения сообщения, включая кнопки."""
+    if message_id is None:
         return
-    context.job_queue.run_once(
-        _del_job, when=delay, data=(chat_id, message_id),
-        name=f"del_{chat_id}_{message_id}",
-    )
+    name = _cancel_timer(context, chat_id, message_id)
+    if cleanup_enabled(chat_id):
+        context.job_queue.run_once(
+            _del_job, when=delay, data=(chat_id, message_id), name=name,
+        )
 
 
 async def service_reply(update, context, text, **kwargs):
-    """Служебный ответ бота: отправляет и ставит на удаление через 5 минут
-    (если авточистка включена). Для подтверждений визарда, списков, ошибок ввода."""
     msg = await update.effective_message.reply_text(text, **kwargs)
-    schedule_delete(context, msg.chat_id, msg.message_id, CLEANUP_DELAY_SERVICE)
+    schedule_delete(context, msg.chat_id, msg.message_id)
     return msg
 
 
-# --- Трекинг сообщений визарда (удаляются пачкой по завершении) --------
-def track_msg(context, chat_id, message_id):
-    """Запоминает id сообщения визарда (реплики бота или ответа юзера),
-    чтобы удалить всю переписку-черновик разом по завершении/отмене."""
-    if message_id is None:
-        return
-    bucket = context.user_data.setdefault("_wiz_msgs", [])
-    bucket.append((chat_id, message_id))
+async def service_edit(update, context, text, **kwargs):
+    q = update.callback_query
+    await q.edit_message_text(text, **kwargs)
+    schedule_delete(context, q.message.chat_id, q.message.message_id)
 
 
-async def purge_tracked(context):
-    """Удаляет все накопленные сообщения визарда сразу (если чистка включена)."""
-    bucket = context.user_data.pop("_wiz_msgs", [])
-    for chat_id, message_id in bucket:
-        if not cleanup_enabled(chat_id):
-            continue
-        try:
-            await context.bot.delete_message(chat_id, message_id)
-        except Exception as e:
-            log.debug("Не удалил из визарда %s/%s: %s", chat_id, message_id, e)
+def dialog(update, context):
+    """Как и ConversationHandler, разделяем состояние по пользователю и чату."""
+    return context.user_data.setdefault(update.effective_chat.id, {})
+
+
+def _track_msg(update, context, msg):
+    """Временная реплика конкретного диалога, включая неверный ввод."""
+    if cleanup_enabled(msg.chat_id):
+        dialog(update, context).setdefault("messages", set()).add(msg.message_id)
+
+
+def text_step(callback):
+    """Только новый ответ пользователя на активном текстовом шаге диалога."""
+    async def tracked(update, context):
+        _track_msg(update, context, update.message)
+        return await callback(update, context)
+
+    return MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, tracked)
+
+
+async def dialog_reply(update, context, text, **kwargs):
+    msg = await update.message.reply_text(text, **kwargs)
+    _track_msg(update, context, msg)
+    return msg
+
+
+def begin_edit(update, context):
+    # Пока открыта форма, карточку не должен удалить старый таймер /list.
+    msg = update.callback_query.message
+    _cancel_timer(context, msg.chat_id, msg.message_id)
+    _track_msg(update, context, msg)
+
+
+async def finish_dialog(update, context, *, keep=None):
+    """Забываем только этот диалог. Итоговая карточка живёт по своему таймеру."""
+    chat_id = update.effective_chat.id
+    state = context.user_data.pop(chat_id, {})
+    for message_id in state.get("messages", ()):
+        if message_id != keep and cleanup_enabled(chat_id):
+            await _delete(context.bot, chat_id, message_id)
